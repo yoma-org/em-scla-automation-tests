@@ -39,7 +39,11 @@ APP=em npx playwright test --grep @smoke --grep-invert @review
 npm run cases:build -- --app em                  # validate cases, regenerate catalog / suites
 npm run cases:check -- --app em                  # CI: fail if generated files are stale
 npm run traceability -- --app em                 # tests ↔ catalog check
+EVIDENCE=1 APP=em npx playwright test --trace on # proof for passed runs (Xray / Jira retest): check-area screenshots + trace
 ```
+
+By default the em check areas take no screenshots: a failure is explained by the `check-areas.md` before/after
+table, the soft-assert messages and the trace kept on failure.
 
 Each app reads its secrets from `projects/<app>/.env` (copy `.env.example`; git-ignored).
 

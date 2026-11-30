@@ -1,5 +1,6 @@
 // src/helpers/checkAreas.ts — reads every "Check area" of an invoice / debit note case for one apartment
-// (and its owner), so a test can compare before / after an action. Each area gets an evidence screenshot.
+// (and its owner), so a test can compare before / after an action. Each area gets an evidence screenshot only
+// when EVIDENCE=1 is set.
 // Global totals (Dashboard AR, AR page total) are shared by everyone on the environment: compare them only
 // as "unchanged / changed by", and expect noise when other people work on the same environment.
 import { test, type Page } from '@playwright/test';
@@ -13,6 +14,7 @@ import { ApartmentSoaTab } from '@pages/apartments/ApartmentSoaTab';
 import { ContactSummaryTab } from '@pages/contacts/ContactSummaryTab';
 import { PendingApprovals } from '@components/PendingApprovals';
 import { type Apartment } from '@api/estates';
+import { withLock } from '@helpers/lock';
 
 /** The check areas, in the order the cases list them. */
 export const AREAS = {
@@ -60,7 +62,11 @@ export async function readCheckAreas(page: Page, apartment: Apartment, filterTyp
   only?: AreaKey[]): Promise<Snapshot> {
   const s = {} as Snapshot;
   const id = test.info().annotations.find(a => a.type === 'tc')?.description ?? 'case';
-  const shot = (key: AreaKey) => evidence(page, `${id}_${tag}_${key}`, [page.getByText(/^(Owner|ID|Phone|Email):/)]);
+  // Screenshots only on request (EVIDENCE=1, e.g. for Xray / Jira retest proof): a failure is already explained by
+  // the before / after table, the soft-assert messages and the trace kept on failure.
+  const shot = async (key: AreaKey) => {
+    if (process.env.EVIDENCE === '1') await evidence(page, `${id}_${tag}_${key}`, [page.getByText(/^(Owner|ID|Phone|Email):/)]);
+  };
   const read = async (key: AreaKey, fn: () => Promise<string>) => {
     if (only && !only.includes(key)) return; // `only`: the case reads just these areas
     // One stuck page must not use up the whole test: each area gets 60 s, then it is recorded as unreadable.
@@ -113,7 +119,11 @@ export async function readCheckAreas(page: Page, apartment: Apartment, filterTyp
     return rowsText(list.rowsWith(apartment.name));
   });
 
-  await read('pendingInvDn', async () => String(await new PendingApprovals(page).count('Inv/DN')));
+  await read('pendingInvDn', async () => {
+    // The counter is in the app's top bar: open the app first when nothing is loaded yet (a test's first read).
+    if (!/^https?:/.test(page.url())) await page.goto('/dashboard');
+    return String(await new PendingApprovals(page).count('Inv/DN'));
+  });
 
   await read('apartmentSummary', async () => {
     const tab = new ApartmentSummaryTab(page);
@@ -164,6 +174,59 @@ export async function readCheckAreas(page: Page, apartment: Apartment, filterTyp
   });
 
   return s;
+}
+
+/** Totals of the whole environment: every test's documents add to them, so they are measured under a lock. */
+export const SHARED_AREAS: readonly AreaKey[] = ['dashboardAr', 'arTotal', 'pendingInvDn'];
+
+const NO_AGING = ['Accounts Receivable 0.00 Ks', 'Current 0.00 Ks', 'Total Amount Overdue 0.00 Ks', '1 Day to 30 Days 0.00 Ks',
+  '31 Days to 60 Days 0.00 Ks', '61 Days to 90 Days 0.00 Ks', '91 Days to 120 Days 0.00 Ks', '121 Days to 150 Days 0.00 Ks',
+  '151 Days to 180 Days 0.00 Ks', '> 180 Days 0.00 Ks'].join(' | ');
+
+/**
+ * What the apartment's own areas show for an apartment created by the test a moment ago (nothing billed yet), as
+ * readCheckAreas reads them (taken from New EM runs, 2026-11-26). Used as the "before" of those areas instead of
+ * opening nine empty screens. Only valid for a NEW apartment and owner.
+ */
+export const NEW_APARTMENT: Readonly<Partial<Snapshot>> = {
+  arList: '0 rows',
+  invoiceList: '0 rows',
+  draftList: '0 rows',
+  apartmentSummary: NO_AGING,
+  apartmentInvoices: 'No invoices for this unit Raise the first one with Add Invoice above',
+  apartmentSoa: 'No statement lines yet',
+  contactSummary: NO_AGING,
+  contactUnpaid: 'Unpaid Invoices (0) | 0 rows',
+  report: '0 rows'
+};
+
+/**
+ * Check areas around a case's action, for a case on a NEW apartment, with tests running in parallel:
+ * - before: the shared totals are read on the UI; the apartment's own areas are NEW_APARTMENT (empty, not opened);
+ * - the shared totals before, the action and the shared totals after run under one lock, so no other test of this
+ *   run adds a document in between and the totals change by exactly this case's amount;
+ * - after: the apartment's own areas are read on the UI outside the lock (they belong to this test only).
+ * Every document the case creates or approves must be made inside `action`.
+ * `only` limits the areas (validation cases); `tags` name the screenshots ("before" / "after" by default).
+ */
+export async function checkAreasAround<T>(page: Page, apartment: Apartment, filterType: FilterType, action: () => Promise<T>,
+  opts: { only?: AreaKey[]; tags?: [string, string] } = {}): Promise<{ before: Snapshot; after: Snapshot; result: T }> {
+  const keys = opts.only ?? (Object.keys(AREAS) as AreaKey[]);
+  const shared = keys.filter(k => SHARED_AREAS.includes(k));
+  const own = keys.filter(k => !SHARED_AREAS.includes(k));
+  const [tagBefore, tagAfter] = opts.tags ?? ['before', 'after'];
+  const { result: locked, waitedMs } = await withLock('em-shared-totals', async () => {
+    const before = { ...Object.fromEntries(own.map(k => [k, NEW_APARTMENT[k] ?? ''])) } as Snapshot;
+    if (shared.length) Object.assign(before, await test.step(`Check areas: ${tagBefore} (shared totals, locked)`, () =>
+      readCheckAreas(page, apartment, filterType, tagBefore, shared)));
+    const result = await action();
+    const afterShared = shared.length ? await test.step(`Check areas: ${tagAfter} (shared totals, locked)`, () =>
+      readCheckAreas(page, apartment, filterType, tagAfter, shared)) : {};
+    return { before, result, afterShared };
+  });
+  if (waitedMs >= 1_000) test.info().annotations.push({ type: 'lock', description: `waited ${Math.round(waitedMs / 1000)} s for another test's shared-totals window` });
+  const afterOwn = own.length ? await test.step(`Check areas: ${tagAfter}`, () => readCheckAreas(page, apartment, filterType, tagAfter, own)) : {};
+  return { before: locked.before, after: { ...locked.afterShared, ...afterOwn } as Snapshot, result: locked.result };
 }
 
 /** Attaches the before / after table to the report and returns the keys that changed. */

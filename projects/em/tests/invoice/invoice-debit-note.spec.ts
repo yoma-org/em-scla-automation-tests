@@ -1,6 +1,9 @@
 // Invoice & Debit Note (docs/test-cases/features/04-invoice-debit-note.md), run on the test environment
 // (TARGET_ENV=test). Each test bills its own new apartment with a new owner (created through the API), so the
 // apartment / contact check areas start from zero. Drafts stay on the environment (nothing is deleted).
+// Tests run in parallel: checkAreasAround measures the shared totals (Dashboard AR, AR total, Inv/DN pending
+// counter) and runs the case's action under one lock, so the totals change by exactly the case's amount; the
+// apartment's own areas are read after the action, outside the lock.
 //
 // Expected results the case does not state come from the Old EM run
 // (projects/old-em, probe check-areas-draft-invoice): a DRAFT changes only the Inv/DN draft list and the
@@ -11,14 +14,10 @@ import { testCase } from '@helpers/testCase';
 import { evidence } from '@helpers/evidence';
 import { amountOrNull, parseAmount } from '@helpers/money';
 import { createApartmentWithOwner } from '@api/estates';
-import { AREAS, agingAmount, compareCheckAreas, readCheckAreas, type AreaKey } from '@helpers/checkAreas';
+import { AREAS, agingAmount, checkAreasAround, compareCheckAreas, type AreaKey } from '@helpers/checkAreas';
 import { filterTypeFor, InvoiceDraftsPage, InvoiceRegisterPage } from '@pages/invoices/InvoiceListPages';
 import { InvoiceDetailPage } from '@pages/invoices/InvoiceDetailPage';
 import { PendingApprovals } from '@components/PendingApprovals';
-
-// One test at a time, in file order, also in CI (fullyParallel, 2 workers): the cases compare shared totals
-// (Dashboard AR, AR total, Inv/DN pending counter) before / after, so two tests posting at once would skew them.
-test.describe.configure({ mode: 'default' });
 
 const dmy = (d: Date, sep = '-') =>
   [d.getDate(), d.getMonth() + 1].map(n => String(n).padStart(2, '0')).concat(String(d.getFullYear())).join(sep);
@@ -111,7 +110,8 @@ async function createInvoiceSteps(page: import('@playwright/test').Page, form: C
         await line.discount.blur();
       }
       await expect.poll(() => line.total.innerText().then(t => amountOrNull(t.trim(), 3)), 'line Total is calculated').not.toBeNull();
-      await expect.soft(line.grossPrice, 'Gross Price is kept as entered').toHaveValue(custom.input.grossPrice.replace(/,/g, ''));
+      // The field may show the value with thousands separators once it is left: compare the digits.
+      await expect.poll(async () => (await line.grossPrice.inputValue()).replace(/,/g, ''), 'Gross Price is kept as entered').toBe(custom.input.grossPrice.replace(/,/g, ''));
       const text = async (l: import('@playwright/test').Locator) => (await l.innerText()).replace(/\s+/g, ' ').trim();
       test.info().annotations.push({ type: 'observed', description: `form figures: Disc. Price ${await text(line.discPrice)} · Tax ${await text(line.tax)} · Total ${await text(line.total)} | ${await text(form.totals)}` });
       await evidence(page, `${opts.tag}_step5-calculated`);
@@ -449,23 +449,21 @@ test.describe('Invoices · Invoice', () => {
           createApartmentWithOwner(page.request, test.info(), addDays(date, -30)));
         test.info().annotations.push({ type: 'data', description: `${apartment.name} (estate ${apartment.id}), owner ${apartment.owner.name} (contact ${apartment.owner.id}), invoice date ${dmy(date, '/')}` });
         const filterType = filterTypeFor(date);
-        const before = await test.step('Check areas: before', () => readCheckAreas(page, apartment, filterType, `${variant.label.replace(' ', '-')}_before`));
+        const { before, after } = await checkAreasAround(page, apartment, filterType, async () => {
+          await createInvoiceSteps(page, form, apartment.name, date, { tag: `INV-001_${variant.label}`, successMessage: true });
 
-        await createInvoiceSteps(page, form, apartment.name, date, { tag: `INV-001_${variant.label}`, successMessage: true });
-
-        await test.step('Expected 2: invoice is saved as draft in Inv/DN', async () => {
-          const detail = new InvoiceDetailPage(page);
-          await expect(page).toHaveURL(InvoiceDetailPage.URL);
-          await detail.loaded();
-          await expect.soft(detail.status, 'status').toHaveText('Draft');
-          await expect.soft(detail.field('Total'), 'saved total').toHaveText(/2,781\.00/);
-          await expect.soft(detail.field('Issue Date'), 'issue date').toHaveText(dmy(date, '/'));
-          await expect.soft(detail.field('Due Date'), 'due date = issue date + 7 days').toHaveText(dmy(addDays(date, 7), '/'));
-          test.info().annotations.push({ type: 'data', description: `draft invoice #${detail.id()}` });
-          await evidence(page, `INV-001_${variant.label}_expected2-draft`);
-        });
-
-        const after = await test.step('Check areas: after', () => readCheckAreas(page, apartment, filterType, `${variant.label.replace(' ', '-')}_after`));
+          await test.step('Expected 2: invoice is saved as draft in Inv/DN', async () => {
+            const detail = new InvoiceDetailPage(page);
+            await expect(page).toHaveURL(InvoiceDetailPage.URL);
+            await detail.loaded();
+            await expect.soft(detail.status, 'status').toHaveText('Draft');
+            await expect.soft(detail.field('Total'), 'saved total').toHaveText(/2,781\.00/);
+            await expect.soft(detail.field('Issue Date'), 'issue date').toHaveText(dmy(date, '/'));
+            await expect.soft(detail.field('Due Date'), 'due date = issue date + 7 days').toHaveText(dmy(addDays(date, 7), '/'));
+            test.info().annotations.push({ type: 'data', description: `draft invoice #${detail.id()}` });
+            await evidence(page, `INV-001_${variant.label}_expected2-draft`);
+          });
+        }, { tags: [`${variant.label.replace(' ', '-')}_before`, `${variant.label.replace(' ', '-')}_after`] });
         const changed = await compareCheckAreas(before, after);
 
         await test.step('Expected 3: notification to the approver (Inv/DN pending counter +1, draft listed)', async () => {
@@ -501,29 +499,28 @@ test.describe('Invoices · Invoice', () => {
       const apartment = await test.step('Setup: own apartment with a new owner (API)', () =>
         createApartmentWithOwner(page.request, test.info(), addDays(date, -30)));
       test.info().annotations.push({ type: 'data', description: `${apartment.name} (estate ${apartment.id}), owner contact ${apartment.owner.id}, invoice date ${dmy(date, '/')}, due ${dmy(due, '/')}, ${daysOverdue} days overdue → "${band}"` });
-      const before = await test.step('Check areas: before', () => readCheckAreas(page, apartment, 'Last Month', 'before'));
-
-      await createInvoiceSteps(page, form, apartment.name, date, { tag: 'INV-003' });
-      const draftUrl = page.url();
-      const pendingAfterDraft = await new PendingApprovals(page).count('Inv/DN');
-      await page.goto(draftUrl);
-
-      const detail = new InvoiceDetailPage(page);
       let code = '';
-      await test.step('Approve the draft (Admin) → Expected 1: due date = issue date + 7 days', async () => {
-        await expect(page).toHaveURL(InvoiceDetailPage.URL);
-        await expect.soft(detail.field('Due Date'), 'draft due date').toHaveText(dmy(due, '/'));
-        await detail.approve();
-        code = (await detail.code.innerText()).replace(/^#/, '').trim();
-        test.info().annotations.push({ type: 'data', description: `approved ${code} (invoice #${detail.id()})` });
-        await expect.soft(detail.status, 'status after approval').toHaveText(/^Unpaid$/i);
-        await expect.soft(detail.field('Issue Date'), 'issue date').toHaveText(dmy(date, '/'));
-        await expect.soft(detail.field('Due Date'), `due date = ${dmy(date, '/')} + 7 days`).toHaveText(dmy(due, '/'));
-        await expect.soft(detail.field('Total'), 'total').toHaveText(total);
-        await evidence(page, 'INV-003_expected1-approved');
-      });
+      let pendingAfterDraft = 0;
+      const { before, after } = await checkAreasAround(page, apartment, 'Last Month', async () => {
+        await createInvoiceSteps(page, form, apartment.name, date, { tag: 'INV-003' });
+        const draftUrl = page.url();
+        pendingAfterDraft = await new PendingApprovals(page).count('Inv/DN');
+        await page.goto(draftUrl);
 
-      const after = await test.step('Check areas: after', () => readCheckAreas(page, apartment, 'Last Month', 'after'));
+        const detail = new InvoiceDetailPage(page);
+        await test.step('Approve the draft (Admin) → Expected 1: due date = issue date + 7 days', async () => {
+          await expect(page).toHaveURL(InvoiceDetailPage.URL);
+          await expect.soft(detail.field('Due Date'), 'draft due date').toHaveText(dmy(due, '/'));
+          await detail.approve();
+          code = (await detail.code.innerText()).replace(/^#/, '').trim();
+          test.info().annotations.push({ type: 'data', description: `approved ${code} (invoice #${detail.id()})` });
+          await expect.soft(detail.status, 'status after approval').toHaveText(/^Unpaid$/i);
+          await expect.soft(detail.field('Issue Date'), 'issue date').toHaveText(dmy(date, '/'));
+          await expect.soft(detail.field('Due Date'), `due date = ${dmy(date, '/')} + 7 days`).toHaveText(dmy(due, '/'));
+          await expect.soft(detail.field('Total'), 'total').toHaveText(total);
+          await evidence(page, 'INV-003_expected1-approved');
+        });
+      });
       await compareCheckAreas(before, after);
       await test.step(`Expected 2 + check areas: AR overdue based on the due date (${daysOverdue} days → "${band}"), unpaid everywhere`, async () =>
         overdueAreaChecks(before, after, { code, date, due, total, amount: 2781, band, pendingAfterDraft }));
@@ -539,76 +536,75 @@ test.describe('Invoices · Invoice', () => {
       const apartment = await test.step('Setup: own apartment with a new owner (API)', () =>
         createApartmentWithOwner(page.request, test.info(), addDays(now, -30)));
       test.info().annotations.push({ type: 'data', description: `${apartment.name} (estate ${apartment.id}), owner contact ${apartment.owner.id}` });
-      const before = await test.step('Check areas: before', () => readCheckAreas(page, apartment, 'This Month', 'before'));
-      const amount3 = async (l: import('@playwright/test').Locator) => {
-        const t = (await l.innerText()).trim();
-        try { return parseAmount(t, 3); } catch { return t; }
-      };
-      const amount2 = async (l: import('@playwright/test').Locator) => parseAmount((await l.innerText()).trim(), 2);
+      const { before, after } = await checkAreasAround(page, apartment, 'This Month', async () => {
+        const amount3 = async (l: import('@playwright/test').Locator) => {
+          const t = (await l.innerText()).trim();
+          try { return parseAmount(t, 3); } catch { return t; }
+        };
+        const amount2 = async (l: import('@playwright/test').Locator) => parseAmount((await l.innerText()).trim(), 2);
 
-      await test.step('1. Click "Invoices / Debit Note" from left menu', async () => {
-        await page.goto('/dashboard');
-        await page.getByRole('navigation', { name: 'Primary' }).getByRole('link', { name: 'Invoices / Debit Note' }).click();
-        await expect(page).toHaveURL(/\/receivables\/invoices$/);
+        await test.step('1. Click "Invoices / Debit Note" from left menu', async () => {
+          await page.goto('/dashboard');
+          await page.getByRole('navigation', { name: 'Primary' }).getByRole('link', { name: 'Invoices / Debit Note' }).click();
+          await expect(page).toHaveURL(/\/receivables\/invoices$/);
+        });
+        await test.step('2. Click "Add invoice" button', async () => {
+          await page.getByRole('link', { name: 'Add Invoice' }).click();
+          await expect(form.heading).toBeVisible();
+        });
+        await test.step('3. Currency will be MMK and Date will be today (default)', async () => {
+          await expect.soft(form.currency, 'default currency').toHaveText('MMK');
+          await expect.soft(form.date, 'default date').toHaveValue(dmy(now));
+        });
+        await test.step('4. Fill the required fields', async () => {
+          await form.chooseApartment(apartment.name);
+          await form.chooseCategory(INV_001.category);
+          await form.choosePaymentTerms(INV_001.paymentTerms);
+          const oldCoRef = await form.fillOldCoRefIfShown();
+          if (oldCoRef) test.info().annotations.push({ type: 'environment', description: `"Old CoRef No." setting enabled; filled "${oldCoRef}"` });
+        });
+        await test.step('5. Item 1: Incl. 5% Tax, 2 × 1,500 → Disc. Price 1,428.571 · Tax 142.858 · Total 2,857.142', async () => {
+          const line = form.line(0);
+          await line.fill({ description: 'Maintenance fees', taxType: 'Incl. 5% Tax', unit: '2', grossPrice: '1500' });
+          await expect.poll(() => amount3(line.total), 'item 1 Total').toBe('2857.142');
+          expect.soft(await amount3(line.discPrice), 'item 1 Disc. Price (1,500 / 1.05)').toBe('1428.571');
+          expect.soft(await amount3(line.tax), 'item 1 Tax').toBe('142.858');
+        });
+        await test.step('6. Add blank line; item 2: 3% Tax, 1 × 15,000 → Disc. Price 15,000 · Tax 450 · Total 15,000', async () => {
+          await form.addLineButton.click();
+          const line = form.line(1);
+          await expect(line.root).toBeVisible();
+          await line.fill({ description: 'Maintenance fees', taxType: '3% Tax', unit: '1', grossPrice: '15000' });
+          await expect.poll(() => amount3(line.total), 'item 2 Total').toBe('15000.000');
+          expect.soft(await amount3(line.discPrice), 'item 2 Disc. Price').toBe('15000.000');
+          expect.soft(await amount3(line.tax), 'item 2 Tax (3 % of 15,000)').toBe('450.000');
+        });
+        await test.step('7. Totals: Gross 17,857.14 · Discount 0.00 · Commercial Tax 592.86 · Grand Total 18,450.00', async () => {
+          await expect.poll(() => amount2(form.total('Grand Total')).catch(() => null), 'Grand Total').toBe('18450.00');
+          expect.soft(await amount2(form.total('Gross Total')), 'Gross Total').toBe('17857.14');
+          expect.soft((await amount2(form.total('Discount'))).replace(/^-/, ''), 'Discount').toBe('0.00');
+          expect.soft(await amount2(form.total('Commercial Tax')), 'Commercial Tax (142.86 + 450.00)').toBe('592.86');
+          await evidence(page, 'INV-008_step7-two-lines');
+        });
+        await test.step('8. Click "Create" button → Expected 1: success message', async () => {
+          await form.createButton.click();
+          const message = page.getByText('Invoice has been successfully created.', { exact: true }).first();
+          await expect.soft(message, '"Invoice has been successfully created." message (exact text from the case)').toBeVisible({ timeout: 10_000 });
+          test.info().annotations.push({ type: 'observed', description: (await message.isVisible())
+            ? `message "${(await message.innerText()).trim()}"`
+            : 'no success message; New EM shows only "Creating this draft…" and then opens the invoice detail' });
+          await expect(page).toHaveURL(InvoiceDetailPage.URL, { timeout: 30_000 });
+        });
+        await test.step('Expected 2: invoice is saved as draft in Inv/DN, with both lines', async () => {
+          const detail = new InvoiceDetailPage(page);
+          await detail.loaded();
+          await expect.soft(detail.status, 'status').toHaveText('Draft');
+          await expect.soft(detail.field('Total'), 'saved total').toHaveText(/18,450\.00/);
+          await expect.soft(detail.lines, 'two invoice lines').toHaveCount(2);
+          test.info().annotations.push({ type: 'data', description: `draft invoice #${detail.id()}` });
+          await evidence(page, 'INV-008_expected2-draft');
+        });
       });
-      await test.step('2. Click "Add invoice" button', async () => {
-        await page.getByRole('link', { name: 'Add Invoice' }).click();
-        await expect(form.heading).toBeVisible();
-      });
-      await test.step('3. Currency will be MMK and Date will be today (default)', async () => {
-        await expect.soft(form.currency, 'default currency').toHaveText('MMK');
-        await expect.soft(form.date, 'default date').toHaveValue(dmy(now));
-      });
-      await test.step('4. Fill the required fields', async () => {
-        await form.chooseApartment(apartment.name);
-        await form.chooseCategory(INV_001.category);
-        await form.choosePaymentTerms(INV_001.paymentTerms);
-        const oldCoRef = await form.fillOldCoRefIfShown();
-        if (oldCoRef) test.info().annotations.push({ type: 'environment', description: `"Old CoRef No." setting enabled; filled "${oldCoRef}"` });
-      });
-      await test.step('5. Item 1: Incl. 5% Tax, 2 × 1,500 → Disc. Price 1,428.571 · Tax 142.858 · Total 2,857.142', async () => {
-        const line = form.line(0);
-        await line.fill({ description: 'Maintenance fees', taxType: 'Incl. 5% Tax', unit: '2', grossPrice: '1500' });
-        await expect.poll(() => amount3(line.total), 'item 1 Total').toBe('2857.142');
-        expect.soft(await amount3(line.discPrice), 'item 1 Disc. Price (1,500 / 1.05)').toBe('1428.571');
-        expect.soft(await amount3(line.tax), 'item 1 Tax').toBe('142.858');
-      });
-      await test.step('6. Add blank line; item 2: 3% Tax, 1 × 15,000 → Disc. Price 15,000 · Tax 450 · Total 15,000', async () => {
-        await form.addLineButton.click();
-        const line = form.line(1);
-        await expect(line.root).toBeVisible();
-        await line.fill({ description: 'Maintenance fees', taxType: '3% Tax', unit: '1', grossPrice: '15000' });
-        await expect.poll(() => amount3(line.total), 'item 2 Total').toBe('15000.000');
-        expect.soft(await amount3(line.discPrice), 'item 2 Disc. Price').toBe('15000.000');
-        expect.soft(await amount3(line.tax), 'item 2 Tax (3 % of 15,000)').toBe('450.000');
-      });
-      await test.step('7. Totals: Gross 17,857.14 · Discount 0.00 · Commercial Tax 592.86 · Grand Total 18,450.00', async () => {
-        await expect.poll(() => amount2(form.total('Grand Total')).catch(() => null), 'Grand Total').toBe('18450.00');
-        expect.soft(await amount2(form.total('Gross Total')), 'Gross Total').toBe('17857.14');
-        expect.soft((await amount2(form.total('Discount'))).replace(/^-/, ''), 'Discount').toBe('0.00');
-        expect.soft(await amount2(form.total('Commercial Tax')), 'Commercial Tax (142.86 + 450.00)').toBe('592.86');
-        await evidence(page, 'INV-008_step7-two-lines');
-      });
-      await test.step('8. Click "Create" button → Expected 1: success message', async () => {
-        await form.createButton.click();
-        const message = page.getByText('Invoice has been successfully created.', { exact: true }).first();
-        await expect.soft(message, '"Invoice has been successfully created." message (exact text from the case)').toBeVisible({ timeout: 10_000 });
-        test.info().annotations.push({ type: 'observed', description: (await message.isVisible())
-          ? `message "${(await message.innerText()).trim()}"`
-          : 'no success message; New EM shows only "Creating this draft…" and then opens the invoice detail' });
-        await expect(page).toHaveURL(InvoiceDetailPage.URL, { timeout: 30_000 });
-      });
-      await test.step('Expected 2: invoice is saved as draft in Inv/DN, with both lines', async () => {
-        const detail = new InvoiceDetailPage(page);
-        await detail.loaded();
-        await expect.soft(detail.status, 'status').toHaveText('Draft');
-        await expect.soft(detail.field('Total'), 'saved total').toHaveText(/18,450\.00/);
-        await expect.soft(detail.lines, 'two invoice lines').toHaveCount(2);
-        test.info().annotations.push({ type: 'data', description: `draft invoice #${detail.id()}` });
-        await evidence(page, 'INV-008_expected2-draft');
-      });
-
-      const after = await test.step('Check areas: after', () => readCheckAreas(page, apartment, 'This Month', 'after'));
       const changed = await compareCheckAreas(before, after);
       await test.step('Expected 3: notification to the approver (Inv/DN pending counter +1, draft listed)', async () => {
         expect.soft(Number(after.pendingInvDn), 'Inv/DN pending counter (others may add drafts too)').toBeGreaterThanOrEqual(Number(before.pendingInvDn) + 1);
@@ -637,21 +633,22 @@ test.describe('Invoices · Invoice', () => {
       const apartment = await test.step('Setup: own apartment with a new owner (API)', () =>
         createApartmentWithOwner(page.request, test.info(), addDays(date, -30)));
       test.info().annotations.push({ type: 'data', description: `${apartment.name} (estate ${apartment.id}), owner contact ${apartment.owner.id}, invoice date ${dmy(date, '/')}, due ${dmy(due, '/')}` });
-      const before = await test.step('Check areas: before', () => readCheckAreas(page, apartment, 'This Month', 'before'));
-      await test.step('Setup: draft invoice with the INV-001 data', () => createInvoiceSteps(page, form, apartment.name, date, { tag: 'INV-017_setup' }));
-      const pendingAfterDraft = await new PendingApprovals(page).count('Inv/DN');
+      let code = '';
+      let pendingAfterDraft = 0;
+      const { before, after } = await checkAreasAround(page, apartment, 'This Month', async () => {
+        await test.step('Setup: draft invoice with the INV-001 data', () => createInvoiceSteps(page, form, apartment.name, date, { tag: 'INV-017_setup' }));
+        pendingAfterDraft = await new PendingApprovals(page).count('Inv/DN');
 
-      const code = await approveFromDraftsSteps(page, apartment.name, 'invoice', { tag: 'INV-017', total, category: INV_001.category });
+        code = await approveFromDraftsSteps(page, apartment.name, 'invoice', { tag: 'INV-017', total, category: INV_001.category });
 
-      await test.step('Expected 2: Commercial Tax is included in the invoice', async () => {
-        const detail = new InvoiceDetailPage(page);
-        await expect.soft(detail.field('Total'), 'total').toHaveText(total);
-        await expect.soft(detail.summary('Commercial Tax'), 'Commercial Tax (3 % of 2,700)').toHaveText('81.00 Ks');
-        await expect.soft(detail.summary('Grand Total'), 'Grand Total = 2,700 + 81 tax').toHaveText(total);
-        await evidence(page, 'INV-017_expected2-tax');
+        await test.step('Expected 2: Commercial Tax is included in the invoice', async () => {
+          const detail = new InvoiceDetailPage(page);
+          await expect.soft(detail.field('Total'), 'total').toHaveText(total);
+          await expect.soft(detail.summary('Commercial Tax'), 'Commercial Tax (3 % of 2,700)').toHaveText('81.00 Ks');
+          await expect.soft(detail.summary('Grand Total'), 'Grand Total = 2,700 + 81 tax').toHaveText(total);
+          await evidence(page, 'INV-017_expected2-tax');
+        });
       });
-
-      const after = await test.step('Check areas: after', () => readCheckAreas(page, apartment, 'This Month', 'after'));
       await compareCheckAreas(before, after);
       await test.step('Expected 3 + check areas: the invoice is unpaid in the apartment and everywhere', async () =>
         approvedAreaChecks(before, after, { code, date, due, total, amount: 2781, pendingAfterDraft }));
@@ -668,21 +665,19 @@ test.describe('Invoices · Invoice', () => {
       const apartment = await test.step('Setup: own apartment with a new owner (API)', () =>
         createApartmentWithOwner(page.request, test.info(), addDays(date, -30)));
       test.info().annotations.push({ type: 'data', description: `${apartment.name} (estate ${apartment.id}), owner contact ${apartment.owner.id}` });
-      const before = await test.step('Check areas: before', () => readCheckAreas(page, apartment, 'This Month', 'before'));
+      const { before, after } = await checkAreasAround(page, apartment, 'This Month', async () => {
+        await createInvoiceSteps(page, form, apartment.name, date, { tag: 'INV-012', successMessage: true, line: bigPriceLine('12,345,678,901,234.56') });
 
-      await createInvoiceSteps(page, form, apartment.name, date, { tag: 'INV-012', successMessage: true, line: bigPriceLine('12,345,678,901,234.56') });
-
-      await test.step('Expected 2: invoice is saved as draft in Inv/DN', async () => {
-        const detail = new InvoiceDetailPage(page);
-        await detail.loaded();
-        await expect.soft(detail.status, 'status').toHaveText('Draft');
-        await expect.soft(detail.lines, 'one invoice line').toHaveCount(1);
-        await expect.soft(detail.lines.first(), 'gross price on the saved line').toContainText('12,345,678,901,234.56');
-        test.info().annotations.push({ type: 'observed', description: `saved draft #${detail.id()}: Total ${(await detail.field('Total').innerText()).trim()}` });
-        await evidence(page, 'INV-012_expected2-draft');
+        await test.step('Expected 2: invoice is saved as draft in Inv/DN', async () => {
+          const detail = new InvoiceDetailPage(page);
+          await detail.loaded();
+          await expect.soft(detail.status, 'status').toHaveText('Draft');
+          await expect.soft(detail.lines, 'one invoice line').toHaveCount(1);
+          await expect.soft(detail.lines.first(), 'gross price on the saved line').toContainText('12,345,678,901,234.56');
+          test.info().annotations.push({ type: 'observed', description: `saved draft #${detail.id()}: Total ${(await detail.field('Total').innerText()).trim()}` });
+          await evidence(page, 'INV-012_expected2-draft');
+        });
       });
-
-      const after = await test.step('Check areas: after', () => readCheckAreas(page, apartment, 'This Month', 'after'));
       const changed = await compareCheckAreas(before, after);
       await test.step('Expected 3: notification to the approver (Inv/DN pending counter +1, draft listed)', async () => {
         expect.soft(Number(after.pendingInvDn), 'Inv/DN pending counter (others may add drafts too)').toBeGreaterThanOrEqual(Number(before.pendingInvDn) + 1);
@@ -715,22 +710,20 @@ test.describe('Invoices · Debit note', () => {
         test.info().annotations.push({ type: 'data', description: `${apartment.name} (estate ${apartment.id}), owner contact ${apartment.owner.id}, debit note date ${dmy(date, '/')}` });
         const filterType = filterTypeFor(date);
         const tag = `INV-020_${variant.label.replace(' ', '-')}`;
-        const before = await test.step('Check areas: before', () => readCheckAreas(page, apartment, filterType, `${variant.label.replace(' ', '-')}_before`));
+        const { before, after } = await checkAreasAround(page, apartment, filterType, async () => {
+          await createDebitNoteSteps(page, form, apartment.name, date, { tag, successMessage: true });
 
-        await createDebitNoteSteps(page, form, apartment.name, date, { tag, successMessage: true });
-
-        await test.step('Expected 2: debit note is saved as draft in Inv/DN', async () => {
-          const detail = new InvoiceDetailPage(page);
-          await expect.soft(detail.type, 'document type').toHaveText('DEBIT NOTE');
-          await expect.soft(detail.status, 'status').toHaveText('Draft');
-          await expect.soft(detail.field('Total'), 'saved total').toHaveText(INV_020.expected.total);
-          await expect.soft(detail.field('Issue Date'), 'issue date').toHaveText(dmy(date, '/'));
-          await expect.soft(detail.field('Due Date'), 'due date = issue date + 15 days').toHaveText(dmy(addDays(date, 15), '/'));
-          test.info().annotations.push({ type: 'data', description: `draft debit note #${detail.id()}` });
-          await evidence(page, `${tag}_expected2-draft`);
-        });
-
-        const after = await test.step('Check areas: after', () => readCheckAreas(page, apartment, filterType, `${variant.label.replace(' ', '-')}_after`));
+          await test.step('Expected 2: debit note is saved as draft in Inv/DN', async () => {
+            const detail = new InvoiceDetailPage(page);
+            await expect.soft(detail.type, 'document type').toHaveText('DEBIT NOTE');
+            await expect.soft(detail.status, 'status').toHaveText('Draft');
+            await expect.soft(detail.field('Total'), 'saved total').toHaveText(INV_020.expected.total);
+            await expect.soft(detail.field('Issue Date'), 'issue date').toHaveText(dmy(date, '/'));
+            await expect.soft(detail.field('Due Date'), 'due date = issue date + 15 days').toHaveText(dmy(addDays(date, 15), '/'));
+            test.info().annotations.push({ type: 'data', description: `draft debit note #${detail.id()}` });
+            await evidence(page, `${tag}_expected2-draft`);
+          });
+        }, { tags: [`${variant.label.replace(' ', '-')}_before`, `${variant.label.replace(' ', '-')}_after`] });
         const changed = await compareCheckAreas(before, after);
         await test.step('Expected 3: notification to the approver (Inv/DN pending counter +1, draft listed)', async () => {
           expect.soft(Number(after.pendingInvDn), 'Inv/DN pending counter (others may add drafts too)').toBeGreaterThanOrEqual(Number(before.pendingInvDn) + 1);
@@ -759,13 +752,14 @@ test.describe('Invoices · Debit note', () => {
       const apartment = await test.step('Setup: own apartment with a new owner (API)', () =>
         createApartmentWithOwner(page.request, test.info(), addDays(date, -30)));
       test.info().annotations.push({ type: 'data', description: `${apartment.name} (estate ${apartment.id}), owner contact ${apartment.owner.id}, debit note date ${dmy(date, '/')}, due ${dmy(due, '/')}` });
-      const before = await test.step('Check areas: before', () => readCheckAreas(page, apartment, 'This Month', 'before'));
-      await test.step('Setup: draft debit note with the INV-020 data', () => createDebitNoteSteps(page, form, apartment.name, date, { tag: 'INV-031_setup' }));
-      const pendingAfterDraft = await new PendingApprovals(page).count('Inv/DN');
+      let code = '';
+      let pendingAfterDraft = 0;
+      const { before, after } = await checkAreasAround(page, apartment, 'This Month', async () => {
+        await test.step('Setup: draft debit note with the INV-020 data', () => createDebitNoteSteps(page, form, apartment.name, date, { tag: 'INV-031_setup' }));
+        pendingAfterDraft = await new PendingApprovals(page).count('Inv/DN');
 
-      const code = await approveFromDraftsSteps(page, apartment.name, 'debit-note', { tag: 'INV-031', total, category: INV_020.category });
-
-      const after = await test.step('Check areas: after', () => readCheckAreas(page, apartment, 'This Month', 'after'));
+        code = await approveFromDraftsSteps(page, apartment.name, 'debit-note', { tag: 'INV-031', total, category: INV_020.category });
+      });
       await compareCheckAreas(before, after);
       await test.step('Expected 2 + check areas: the debit note is unpaid in the apartment and everywhere', async () =>
         approvedAreaChecks(before, after, { code, date, due, total, amount: 225000, pendingAfterDraft }));
@@ -780,21 +774,19 @@ test.describe('Invoices · Debit note', () => {
       const apartment = await test.step('Setup: own apartment with a new owner (API)', () =>
         createApartmentWithOwner(page.request, test.info(), addDays(date, -30)));
       test.info().annotations.push({ type: 'data', description: `${apartment.name} (estate ${apartment.id}), owner contact ${apartment.owner.id}` });
-      const before = await test.step('Check areas: before', () => readCheckAreas(page, apartment, 'This Month', 'before'));
+      const { before, after } = await checkAreasAround(page, apartment, 'This Month', async () => {
+        await createDebitNoteSteps(page, form, apartment.name, date, { tag: 'INV-025', successMessage: true, data: INV_025 });
 
-      await createDebitNoteSteps(page, form, apartment.name, date, { tag: 'INV-025', successMessage: true, data: INV_025 });
-
-      await test.step('Expected 2: debit note is saved as draft in Inv/DN', async () => {
-        const detail = new InvoiceDetailPage(page);
-        await expect.soft(detail.type, 'document type').toHaveText('DEBIT NOTE');
-        await expect.soft(detail.status, 'status').toHaveText('Draft');
-        await expect.soft(detail.field('Total'), 'saved total').toHaveText(INV_025.expected.total);
-        await expect.soft(detail.field('Due Date'), 'due date = issue date + 15 days').toHaveText(dmy(addDays(date, 15), '/'));
-        test.info().annotations.push({ type: 'data', description: `draft debit note #${detail.id()}` });
-        await evidence(page, 'INV-025_expected2-draft');
+        await test.step('Expected 2: debit note is saved as draft in Inv/DN', async () => {
+          const detail = new InvoiceDetailPage(page);
+          await expect.soft(detail.type, 'document type').toHaveText('DEBIT NOTE');
+          await expect.soft(detail.status, 'status').toHaveText('Draft');
+          await expect.soft(detail.field('Total'), 'saved total').toHaveText(INV_025.expected.total);
+          await expect.soft(detail.field('Due Date'), 'due date = issue date + 15 days').toHaveText(dmy(addDays(date, 15), '/'));
+          test.info().annotations.push({ type: 'data', description: `draft debit note #${detail.id()}` });
+          await evidence(page, 'INV-025_expected2-draft');
+        });
       });
-
-      const after = await test.step('Check areas: after', () => readCheckAreas(page, apartment, 'This Month', 'after'));
       const changed = await compareCheckAreas(before, after);
       await test.step('Expected 3: notification to the approver (Inv/DN pending counter +1, draft listed)', async () => {
         expect.soft(Number(after.pendingInvDn), 'Inv/DN pending counter (others may add drafts too)').toBeGreaterThanOrEqual(Number(before.pendingInvDn) + 1);
@@ -825,30 +817,29 @@ test.describe('Invoices · Debit note', () => {
       const apartment = await test.step('Setup: own apartment with a new owner (API)', () =>
         createApartmentWithOwner(page.request, test.info(), addDays(date, -30)));
       test.info().annotations.push({ type: 'data', description: `${apartment.name} (estate ${apartment.id}), owner contact ${apartment.owner.id}, debit note date ${dmy(date, '/')}, due ${dmy(due, '/')}, ${daysOverdue} days overdue → "${band}"` });
-      const before = await test.step('Check areas: before', () => readCheckAreas(page, apartment, 'Last Month', 'before'));
-
-      await createDebitNoteSteps(page, form, apartment.name, date, { tag: 'INV-029', data: INV_029 });
-      const draftUrl = page.url();
-      const pendingAfterDraft = await new PendingApprovals(page).count('Inv/DN');
-      await page.goto(draftUrl);
-
-      const detail = new InvoiceDetailPage(page);
       let code = '';
-      await test.step('Approve the draft (Admin) → Expected 1: due date = issue date + 7 days', async () => {
-        await expect(page).toHaveURL(InvoiceDetailPage.URL);
-        await expect.soft(detail.field('Due Date'), 'draft due date').toHaveText(dmy(due, '/'));
-        await detail.approve();
-        code = (await detail.code.innerText()).replace(/^#/, '').trim();
-        test.info().annotations.push({ type: 'data', description: `approved ${code} (debit note #${detail.id()})` });
-        expect.soft(code, 'ref number').toMatch(KIND['debit-note'].code);
-        await expect.soft(detail.status, 'status after approval').toHaveText(/^Unpaid$/i);
-        await expect.soft(detail.field('Issue Date'), 'issue date').toHaveText(dmy(date, '/'));
-        await expect.soft(detail.field('Due Date'), `due date = ${dmy(date, '/')} + 7 days`).toHaveText(dmy(due, '/'));
-        await expect.soft(detail.field('Total'), 'total').toHaveText(total);
-        await evidence(page, 'INV-029_expected1-approved');
-      });
+      let pendingAfterDraft = 0;
+      const { before, after } = await checkAreasAround(page, apartment, 'Last Month', async () => {
+        await createDebitNoteSteps(page, form, apartment.name, date, { tag: 'INV-029', data: INV_029 });
+        const draftUrl = page.url();
+        pendingAfterDraft = await new PendingApprovals(page).count('Inv/DN');
+        await page.goto(draftUrl);
 
-      const after = await test.step('Check areas: after', () => readCheckAreas(page, apartment, 'Last Month', 'after'));
+        const detail = new InvoiceDetailPage(page);
+        await test.step('Approve the draft (Admin) → Expected 1: due date = issue date + 7 days', async () => {
+          await expect(page).toHaveURL(InvoiceDetailPage.URL);
+          await expect.soft(detail.field('Due Date'), 'draft due date').toHaveText(dmy(due, '/'));
+          await detail.approve();
+          code = (await detail.code.innerText()).replace(/^#/, '').trim();
+          test.info().annotations.push({ type: 'data', description: `approved ${code} (debit note #${detail.id()})` });
+          expect.soft(code, 'ref number').toMatch(KIND['debit-note'].code);
+          await expect.soft(detail.status, 'status after approval').toHaveText(/^Unpaid$/i);
+          await expect.soft(detail.field('Issue Date'), 'issue date').toHaveText(dmy(date, '/'));
+          await expect.soft(detail.field('Due Date'), `due date = ${dmy(date, '/')} + 7 days`).toHaveText(dmy(due, '/'));
+          await expect.soft(detail.field('Total'), 'total').toHaveText(total);
+          await evidence(page, 'INV-029_expected1-approved');
+        });
+      });
       await compareCheckAreas(before, after);
       await test.step(`Expected 2 + check areas: AR overdue based on the due date (${daysOverdue} days → "${band}")`, async () =>
         overdueAreaChecks(before, after, { code, date, due, total, amount: 3000, band, pendingAfterDraft }));
@@ -912,12 +903,16 @@ test.describe('Invoices · Listing', () => {
           test.info().annotations.push({ type: 'observed', description: `${code} View PDF: ${where}; PDF response ${response ? `${response.status()} ${response.url()}` : 'none'}` });
           expect.soft(response, 'a PDF is served').not.toBeNull();
           if (response) {
-            // The body is gone once the tab shows the PDF: judge by status, type and the file name it is served as.
+            // The body is gone once the tab shows the PDF: judge by status, type and the file name it is served as
+            // (in the URL of a stored PDF, or in Content-Disposition when New EM makes it on request, document-jobs).
+            const disposition = response.headers()['content-disposition'] ?? '';
+            test.info().annotations.push({ type: 'observed', description: `${code} PDF Content-Disposition: ${disposition || 'none'}` });
             expect.soft(response.status(), 'PDF response status').toBe(200);
-            expect.soft(decodeURIComponent(response.url()), 'PDF of this document').toContain(`${code}.pdf`);
+            expect.soft(`${decodeURIComponent(response.url())} ${decodeURIComponent(disposition)}`, 'PDF of this document').toContain(`${code}.pdf`);
           }
           if (tab) {
-            await evidence(tab, `INV-037_${prefix}_view-pdf`).catch(() => {});
+            // The PDF viewer tab cannot take the info bar (evidence() would hang there): plain screenshot, time-limited.
+            await tab.screenshot({ timeout: 15_000 }).then(body => test.info().attach(`INV-037_${prefix}_view-pdf`, { body, contentType: 'image/png' }), () => {});
             await tab.close();
           } else {
             await evidence(page, `INV-037_${prefix}_view-pdf`);
@@ -956,45 +951,44 @@ test.describe('Invoices · Invoice validation', () => {
         createApartmentWithOwner(page.request, test.info(), addDays(today(), -30)));
       test.info().annotations.push({ type: 'data', description: `${apartment.name} (estate ${apartment.id})` });
       const areas: AreaKey[] = ['draftList', 'pendingInvDn'];
-      const before = await test.step('Check areas: before', () => readCheckAreas(page, apartment, 'This Month', 'before', areas));
-      const amount = async (l: import('@playwright/test').Locator) => {
-        const t = (await l.innerText()).trim();
-        try { return parseAmount(t, 2); } catch { return t; } // e.g. "Not calculated yet"
-      };
+      const { before, after } = await checkAreasAround(page, apartment, 'This Month', async () => {
+        const amount = async (l: import('@playwright/test').Locator) => {
+          const t = (await l.innerText()).trim();
+          try { return parseAmount(t, 2); } catch { return t; } // e.g. "Not calculated yet"
+        };
 
-      for (const discount of ['99', '100', '120']) await test.step(`Discount ${discount} %`, async () => {
-        await test.step('1-3. Invoices / Debit Note › Add Invoice; Currency MMK, Date today', async () => {
-          await page.goto('/dashboard');
-          await page.getByRole('navigation', { name: 'Primary' }).getByRole('link', { name: 'Invoices / Debit Note' }).click();
-          await page.getByRole('link', { name: 'Add Invoice' }).click();
-          await expect(form.heading).toBeVisible();
-          await expect.soft(form.currency, 'default currency').toHaveText('MMK');
-          await expect.soft(form.date, 'default date').toHaveValue(dmy(today()));
+        for (const discount of ['99', '100', '120']) await test.step(`Discount ${discount} %`, async () => {
+          await test.step('1-3. Invoices / Debit Note › Add Invoice; Currency MMK, Date today', async () => {
+            await page.goto('/dashboard');
+            await page.getByRole('navigation', { name: 'Primary' }).getByRole('link', { name: 'Invoices / Debit Note' }).click();
+            await page.getByRole('link', { name: 'Add Invoice' }).click();
+            await expect(form.heading).toBeVisible();
+            await expect.soft(form.currency, 'default currency').toHaveText('MMK');
+            await expect.soft(form.date, 'default date').toHaveValue(dmy(today()));
+          });
+
+          const line = form.line(0);
+          await test.step(`4. Fill the item with Discount ${discount} %`, async () => {
+            await line.fill({ ...INV_001.line, discount });
+            await page.waitForLoadState('networkidle').catch(() => {});
+            const kept = await line.discount.inputValue();
+            const messages = (await line.root.getByRole('alert').or(page.getByRole('main').getByRole('alert')).allInnerTexts()).map(t => t.trim()).filter(Boolean);
+            test.info().annotations.push({ type: 'observed', description: `${discount} %: Discount field shows "${kept}"; Disc. Price "${(await line.discPrice.innerText()).trim()}", Total "${(await line.total.innerText()).trim()}"${messages.length ? `; message: ${messages.join(' | ')}` : ''}` });
+            await evidence(page, `INV-004_${discount}_step4-discount`);
+            if (discount === '99') {
+              await expect.soft(line.discount, '99 % is accepted').toHaveValue('99');
+              await expect.poll(() => amount(line.total), 'line Total (2 × 15.00)').toBe('30.00');
+              expect.soft(await amount(line.discPrice), 'Disc. Price (1,500 − 99 %)').toBe('15.00');
+              expect.soft(await amount(line.tax), 'Tax (3 % of 30.00)').toBe('0.90');
+              expect.soft(await amount(form.total('Grand Total')), 'Grand Total').toBe('30.90');
+            } else {
+              await expect.soft(line.discount, `Expected 2: ${discount} % is cleared automatically`).toHaveValue('');
+            }
+          });
+
+          if (discount !== '99') await rejectedDiscountCreateSteps(page, form, apartment.name, { tag: `INV-004_${discount}`, label: `${discount} % discount` });
         });
-
-        const line = form.line(0);
-        await test.step(`4. Fill the item with Discount ${discount} %`, async () => {
-          await line.fill({ ...INV_001.line, discount });
-          await page.waitForLoadState('networkidle').catch(() => {});
-          const kept = await line.discount.inputValue();
-          const messages = (await line.root.getByRole('alert').or(page.getByRole('main').getByRole('alert')).allInnerTexts()).map(t => t.trim()).filter(Boolean);
-          test.info().annotations.push({ type: 'observed', description: `${discount} %: Discount field shows "${kept}"; Disc. Price "${(await line.discPrice.innerText()).trim()}", Total "${(await line.total.innerText()).trim()}"${messages.length ? `; message: ${messages.join(' | ')}` : ''}` });
-          await evidence(page, `INV-004_${discount}_step4-discount`);
-          if (discount === '99') {
-            await expect.soft(line.discount, '99 % is accepted').toHaveValue('99');
-            await expect.poll(() => amount(line.total), 'line Total (2 × 15.00)').toBe('30.00');
-            expect.soft(await amount(line.discPrice), 'Disc. Price (1,500 − 99 %)').toBe('15.00');
-            expect.soft(await amount(line.tax), 'Tax (3 % of 30.00)').toBe('0.90');
-            expect.soft(await amount(form.total('Grand Total')), 'Grand Total').toBe('30.90');
-          } else {
-            await expect.soft(line.discount, `Expected 2: ${discount} % is cleared automatically`).toHaveValue('');
-          }
-        });
-
-        if (discount !== '99') await rejectedDiscountCreateSteps(page, form, apartment.name, { tag: `INV-004_${discount}`, label: `${discount} % discount` });
-      });
-
-      const after = await test.step('Check areas: after', () => readCheckAreas(page, apartment, 'This Month', 'after', areas));
+      }, { only: areas });
       await compareCheckAreas(before, after);
       await test.step('Check areas: nothing was created (Draft list and pending counter unchanged)', async () => {
         expect.soft(after.draftList, AREAS.draftList).toBe(before.draftList);
@@ -1015,31 +1009,29 @@ test.describe('Invoices · Invoice validation', () => {
         createApartmentWithOwner(page.request, test.info(), addDays(today(), -30)));
       test.info().annotations.push({ type: 'data', description: `${apartment.name} (estate ${apartment.id})` });
       const areas: AreaKey[] = ['draftList', 'pendingInvDn'];
-      const before = await test.step('Check areas: before', () => readCheckAreas(page, apartment, 'This Month', 'before', areas));
+      const { before, after } = await checkAreasAround(page, apartment, 'This Month', async () => {
+        for (const input of ['typed', 'pasted'] as const) await test.step(`Discount 15.55 % ${input}`, async () => {
+          await test.step('1-3. Invoices / Debit Note › Add Invoice; Currency MMK, Date today', async () => {
+            await page.goto('/dashboard');
+            await page.getByRole('navigation', { name: 'Primary' }).getByRole('link', { name: 'Invoices / Debit Note' }).click();
+            await page.getByRole('link', { name: 'Add Invoice' }).click();
+            await expect(form.heading).toBeVisible();
+            await expect.soft(form.currency, 'default currency').toHaveText('MMK');
+            await expect.soft(form.date, 'default date').toHaveValue(dmy(today()));
+          });
 
-      for (const input of ['typed', 'pasted'] as const) await test.step(`Discount 15.55 % ${input}`, async () => {
-        await test.step('1-3. Invoices / Debit Note › Add Invoice; Currency MMK, Date today', async () => {
-          await page.goto('/dashboard');
-          await page.getByRole('navigation', { name: 'Primary' }).getByRole('link', { name: 'Invoices / Debit Note' }).click();
-          await page.getByRole('link', { name: 'Add Invoice' }).click();
-          await expect(form.heading).toBeVisible();
-          await expect.soft(form.currency, 'default currency').toHaveText('MMK');
-          await expect.soft(form.date, 'default date').toHaveValue(dmy(today()));
+          const line = form.line(0);
+          await test.step(`4. Fill the item with Discount 15.55 % (${input}) → Expected 2: cleared automatically`, async () => {
+            await line.fill({ ...INV_001.line, discount: undefined });
+            const kept = await enterDiscount(page, line, '15.55', input);
+            test.info().annotations.push({ type: 'observed', description: `15.55 % ${input}: Discount field shows "${kept}"; Disc. Price "${(await line.discPrice.innerText()).trim()}", Total "${(await line.total.innerText()).trim()}"` });
+            await evidence(page, `INV-005_${input}_step4-discount`);
+            await expect.soft(line.discount, `Expected 2: 15.55 % (${input}) is cleared automatically`).toHaveValue('');
+          });
+
+          await rejectedDiscountCreateSteps(page, form, apartment.name, { tag: `INV-005_${input}`, label: `15.55 % discount (${input})` });
         });
-
-        const line = form.line(0);
-        await test.step(`4. Fill the item with Discount 15.55 % (${input}) → Expected 2: cleared automatically`, async () => {
-          await line.fill({ ...INV_001.line, discount: undefined });
-          const kept = await enterDiscount(page, line, '15.55', input);
-          test.info().annotations.push({ type: 'observed', description: `15.55 % ${input}: Discount field shows "${kept}"; Disc. Price "${(await line.discPrice.innerText()).trim()}", Total "${(await line.total.innerText()).trim()}"` });
-          await evidence(page, `INV-005_${input}_step4-discount`);
-          await expect.soft(line.discount, `Expected 2: 15.55 % (${input}) is cleared automatically`).toHaveValue('');
-        });
-
-        await rejectedDiscountCreateSteps(page, form, apartment.name, { tag: `INV-005_${input}`, label: `15.55 % discount (${input})` });
-      });
-
-      const after = await test.step('Check areas: after', () => readCheckAreas(page, apartment, 'This Month', 'after', areas));
+      }, { only: areas });
       await compareCheckAreas(before, after);
       await test.step('Check areas: nothing was created (Draft list and pending counter unchanged)', async () => {
         expect.soft(after.draftList, AREAS.draftList).toBe(before.draftList);
@@ -1058,34 +1050,32 @@ test.describe('Invoices · Invoice validation', () => {
         createApartmentWithOwner(page.request, test.info(), addDays(today(), -30)));
       test.info().annotations.push({ type: 'data', description: `${apartment.name} (estate ${apartment.id})` });
       const areas: AreaKey[] = ['draftList', 'pendingInvDn'];
-      const before = await test.step('Check areas: before', () => readCheckAreas(page, apartment, 'This Month', 'before', areas));
+      const { before, after } = await checkAreasAround(page, apartment, 'This Month', async () => {
+        for (const value of ['1500', '1600']) for (const input of ['typed', 'pasted'] as const) await test.step(`Discount ${value} Ks ${input}`, async () => {
+          await test.step('1-3. Invoices / Debit Note › Add Invoice; Currency MMK, Date today', async () => {
+            await page.goto('/dashboard');
+            await page.getByRole('navigation', { name: 'Primary' }).getByRole('link', { name: 'Invoices / Debit Note' }).click();
+            await page.getByRole('link', { name: 'Add Invoice' }).click();
+            await expect(form.heading).toBeVisible();
+            await expect.soft(form.currency, 'default currency').toHaveText('MMK');
+            await expect.soft(form.date, 'default date').toHaveValue(dmy(today()));
+          });
 
-      for (const value of ['1500', '1600']) for (const input of ['typed', 'pasted'] as const) await test.step(`Discount ${value} Ks ${input}`, async () => {
-        await test.step('1-3. Invoices / Debit Note › Add Invoice; Currency MMK, Date today', async () => {
-          await page.goto('/dashboard');
-          await page.getByRole('navigation', { name: 'Primary' }).getByRole('link', { name: 'Invoices / Debit Note' }).click();
-          await page.getByRole('link', { name: 'Add Invoice' }).click();
-          await expect(form.heading).toBeVisible();
-          await expect.soft(form.currency, 'default currency').toHaveText('MMK');
-          await expect.soft(form.date, 'default date').toHaveValue(dmy(today()));
+          const line = form.line(0);
+          await test.step(`4. Fill the item with Discount ${value} Ks (${input}; gross price 1,500) → Expected 2: cleared automatically`, async () => {
+            await line.fill({ ...INV_001.line, discount: undefined });
+            await form.discountInKs.check();
+            await expect(form.discountInKs, 'Discount in Ks').toBeChecked();
+            const kept = await enterDiscount(page, line, value, input);
+            const messages = (await line.root.getByRole('alert').allInnerTexts()).map(t => t.trim()).filter(Boolean);
+            test.info().annotations.push({ type: 'observed', description: `${value} Ks ${input}: Discount field shows "${kept}"; Disc. Price "${(await line.discPrice.innerText()).trim()}", Total "${(await line.total.innerText()).trim()}"${messages.length ? `; message: ${messages.join(' | ')}` : ''}`.replace(/\s+/g, ' ') });
+            await evidence(page, `INV-006_${value}_${input}_step4-discount`);
+            await expect.soft(line.discount, `Expected 2: ${value} Ks (${input}) is cleared automatically`).toHaveValue('');
+          });
+
+          await rejectedDiscountCreateSteps(page, form, apartment.name, { tag: `INV-006_${value}_${input}`, label: `${value} Ks discount (${input})` });
         });
-
-        const line = form.line(0);
-        await test.step(`4. Fill the item with Discount ${value} Ks (${input}; gross price 1,500) → Expected 2: cleared automatically`, async () => {
-          await line.fill({ ...INV_001.line, discount: undefined });
-          await form.discountInKs.check();
-          await expect(form.discountInKs, 'Discount in Ks').toBeChecked();
-          const kept = await enterDiscount(page, line, value, input);
-          const messages = (await line.root.getByRole('alert').allInnerTexts()).map(t => t.trim()).filter(Boolean);
-          test.info().annotations.push({ type: 'observed', description: `${value} Ks ${input}: Discount field shows "${kept}"; Disc. Price "${(await line.discPrice.innerText()).trim()}", Total "${(await line.total.innerText()).trim()}"${messages.length ? `; message: ${messages.join(' | ')}` : ''}`.replace(/\s+/g, ' ') });
-          await evidence(page, `INV-006_${value}_${input}_step4-discount`);
-          await expect.soft(line.discount, `Expected 2: ${value} Ks (${input}) is cleared automatically`).toHaveValue('');
-        });
-
-        await rejectedDiscountCreateSteps(page, form, apartment.name, { tag: `INV-006_${value}_${input}`, label: `${value} Ks discount (${input})` });
-      });
-
-      const after = await test.step('Check areas: after', () => readCheckAreas(page, apartment, 'This Month', 'after', areas));
+      }, { only: areas });
       await compareCheckAreas(before, after);
       await test.step('Check areas: nothing was created (Draft list and pending counter unchanged)', async () => {
         expect.soft(after.draftList, AREAS.draftList).toBe(before.draftList);
@@ -1104,46 +1094,44 @@ test.describe('Invoices · Invoice validation', () => {
         createApartmentWithOwner(page.request, test.info(), addDays(today(), -30)));
       test.info().annotations.push({ type: 'data', description: `${apartment.name} (estate ${apartment.id})` });
       const areas: AreaKey[] = ['draftList', 'pendingInvDn'];
-      const before = await test.step('Check areas: before', () => readCheckAreas(page, apartment, 'This Month', 'before', areas));
+      const { before, after } = await checkAreasAround(page, apartment, 'This Month', async () => {
+        await test.step('1-3. Invoices / Debit Note › Add Invoice; Currency MMK, Date today', async () => {
+          await page.goto('/dashboard');
+          await page.getByRole('navigation', { name: 'Primary' }).getByRole('link', { name: 'Invoices / Debit Note' }).click();
+          await page.getByRole('link', { name: 'Add Invoice' }).click();
+          await expect(form.heading).toBeVisible();
+          await expect.soft(form.currency, 'default currency').toHaveText('MMK');
+          await expect.soft(form.date, 'default date').toHaveValue(dmy(today()));
+        });
 
-      await test.step('1-3. Invoices / Debit Note › Add Invoice; Currency MMK, Date today', async () => {
-        await page.goto('/dashboard');
-        await page.getByRole('navigation', { name: 'Primary' }).getByRole('link', { name: 'Invoices / Debit Note' }).click();
-        await page.getByRole('link', { name: 'Add Invoice' }).click();
-        await expect(form.heading).toBeVisible();
-        await expect.soft(form.currency, 'default currency').toHaveText('MMK');
-        await expect.soft(form.date, 'default date').toHaveValue(dmy(today()));
-      });
+        await test.step('4. Fill the required fields', async () => {
+          await form.chooseApartment(apartment.name);
+          await form.chooseCategory(INV_001.category);
+          await form.choosePaymentTerms(INV_001.paymentTerms);
+          const oldCoRef = await form.fillOldCoRefIfShown();
+          if (oldCoRef) test.info().annotations.push({ type: 'environment', description: `"Old CoRef No." setting enabled; filled "${oldCoRef}"` });
+        });
 
-      await test.step('4. Fill the required fields', async () => {
-        await form.chooseApartment(apartment.name);
-        await form.chooseCategory(INV_001.category);
-        await form.choosePaymentTerms(INV_001.paymentTerms);
-        const oldCoRef = await form.fillOldCoRefIfShown();
-        if (oldCoRef) test.info().annotations.push({ type: 'environment', description: `"Old CoRef No." setting enabled; filled "${oldCoRef}"` });
-      });
-
-      const line = form.line(0);
-      await test.step('5. Item with Tax type "Incl. 5% Tax", Unit 2, Gross price 1500 → the Discount field is disabled and takes no amount', async () => {
-        await line.fill({ description: INV_001.line.description, taxType: 'Incl. 5% Tax', unit: '2', grossPrice: '1500' });
-        // Figures are recorded, not checked: wait for the calculation, then note them.
-        await expect.poll(async () => (await line.total.innerText()).trim(), { message: 'line calculated', timeout: 20_000 })
-          .not.toMatch(/Not calculated|^—$/).catch(() => {});
-        const figure = async (l: import('@playwright/test').Locator) => (await l.innerText()).replace(/\s+/g, ' ').trim();
-        test.info().annotations.push({ type: 'observed', description: `Incl. 5% Tax, 2 × 1500: Disc. Price "${await figure(line.discPrice)}", Tax "${await figure(line.tax)}", Total "${await figure(line.total)}"; totals: Gross ${await figure(form.total('Gross Total'))} · Discount ${await figure(form.total('Discount'))} · Commercial Tax ${await figure(form.total('Commercial Tax'))} · Grand ${await figure(form.total('Grand Total'))}` });
-        await evidence(page, 'INV-007_step5-discount-disabled');
-        for (const mode of ['%', 'Ks'] as const) {
-          if (mode === 'Ks') await form.discountInKs.click();
-          await expect.soft(line.discount, `Discount field disabled (${mode})`).toBeDisabled();
-          // Try to enter an amount anyway, typed and pasted, straight into the Discount field (both need it enabled).
-          await line.discount.pressSequentially('10', { timeout: 2_000 }).catch(() => {});
-          await line.discount.fill('10', { timeout: 2_000 }).catch(() => {});
-          await expect.soft(line.discount, `no amount can be entered (${mode})`).toHaveValue('');
-        }
-        await evidence(page, 'INV-007_step5-discount-disabled-ks');
-      });
-
-      const after = await test.step('Check areas: after', () => readCheckAreas(page, apartment, 'This Month', 'after', areas));
+        const line = form.line(0);
+        await test.step('5. Item with Tax type "Incl. 5% Tax", Unit 2, Gross price 1500 → the Discount field is disabled and takes no amount', async () => {
+          await line.fill({ description: INV_001.line.description, taxType: 'Incl. 5% Tax', unit: '2', grossPrice: '1500' });
+          // Figures are recorded, not checked: wait for the calculation, then note them.
+          await expect.poll(async () => (await line.total.innerText()).trim(), { message: 'line calculated', timeout: 20_000 })
+            .not.toMatch(/Not calculated|^—$/).catch(() => {});
+          const figure = async (l: import('@playwright/test').Locator) => (await l.innerText()).replace(/\s+/g, ' ').trim();
+          test.info().annotations.push({ type: 'observed', description: `Incl. 5% Tax, 2 × 1500: Disc. Price "${await figure(line.discPrice)}", Tax "${await figure(line.tax)}", Total "${await figure(line.total)}"; totals: Gross ${await figure(form.total('Gross Total'))} · Discount ${await figure(form.total('Discount'))} · Commercial Tax ${await figure(form.total('Commercial Tax'))} · Grand ${await figure(form.total('Grand Total'))}` });
+          await evidence(page, 'INV-007_step5-discount-disabled');
+          for (const mode of ['%', 'Ks'] as const) {
+            if (mode === 'Ks') await form.discountInKs.click();
+            await expect.soft(line.discount, `Discount field disabled (${mode})`).toBeDisabled();
+            // Try to enter an amount anyway, typed and pasted, straight into the Discount field (both need it enabled).
+            await line.discount.pressSequentially('10', { timeout: 2_000 }).catch(() => {});
+            await line.discount.fill('10', { timeout: 2_000 }).catch(() => {});
+            await expect.soft(line.discount, `no amount can be entered (${mode})`).toHaveValue('');
+          }
+          await evidence(page, 'INV-007_step5-discount-disabled-ks');
+        });
+      }, { only: areas });
       await compareCheckAreas(before, after);
       await test.step('Check areas: nothing was created (Draft list and pending counter unchanged)', async () => {
         expect.soft(after.draftList, AREAS.draftList).toBe(before.draftList);
@@ -1172,52 +1160,50 @@ test.describe('Invoices · Invoice validation', () => {
           createApartmentWithOwner(page.request, test.info(), addDays(today(), -30)));
         test.info().annotations.push({ type: 'data', description: `${apartment.name} (estate ${apartment.id})` });
         const areas: AreaKey[] = ['draftList', 'pendingInvDn'];
-        const before = await test.step('Check areas: before', () => readCheckAreas(page, apartment, 'This Month', 'before', areas));
-
-        await test.step('1-3. Invoices / Debit Note › Add Invoice; Currency MMK, Date today', async () => {
-          await page.goto('/dashboard');
-          await page.getByRole('navigation', { name: 'Primary' }).getByRole('link', { name: 'Invoices / Debit Note' }).click();
-          await page.getByRole('link', { name: 'Add Invoice' }).click();
-          await expect(form.heading).toBeVisible();
-          await expect.soft(form.currency, 'default currency').toHaveText('MMK');
-          await expect.soft(form.date, 'default date').toHaveValue(dmy(today()));
-        });
-        await test.step(`4. Fill the required fields but not ${v.missing}`, async () => {
-          if (v.missing !== 'apartment') await form.chooseApartment(apartment.name);
-          if (v.missing !== 'income category') await form.chooseCategory(INV_001.category);
-          await form.choosePaymentTerms(INV_001.paymentTerms);
-          const oldCoRef = await form.fillOldCoRefIfShown();
-          if (oldCoRef) test.info().annotations.push({ type: 'environment', description: `"Old CoRef No." setting enabled; filled "${oldCoRef}"` });
-        });
-        await test.step(`5. Fill the item${v.missing === 'item description' ? ' without Item Description' : ''} (3% Tax, 2 × 1,500, Discount 10 Ks)`, async () => {
-          const line = form.line(0);
-          await line.fill({ ...INV_001.line, description: v.missing === 'item description' ? undefined : INV_001.line.description, discount: undefined });
-          await form.discountInKs.check();
-          await line.discount.fill('10');
-          await line.discount.blur();
-          // As Old EM (probe inv009-required-fields): the line is calculated before Create.
-          const fig = async (l: import('@playwright/test').Locator) => { const t = (await l.innerText()).trim(); try { return parseAmount(t, 3); } catch { return t; } };
-          await expect.poll(() => fig(line.total), 'line Total (2 × 1,490)').toBe('2980.000');
-          expect.soft(await fig(line.discPrice), 'Disc. Price (1,500 − 10 Ks)').toBe('1490.000');
-          expect.soft(await fig(line.tax), 'Tax (3 % of 2,980)').toBe('89.400');
-          expect.soft(parseAmount((await form.total('Grand Total').innerText()).trim(), 2), 'Grand Total').toBe('3069.40');
-        });
-        await test.step(`6. Click "Create" → "${v.expected}" under the ${v.field} box`, async () => {
-          await form.createButton.click();
-          await page.waitForLoadState('networkidle').catch(() => {});
-          await expect.soft(page, 'no invoice is created').toHaveURL(/\/receivables\/invoices\/new$/);
-          // Field messages only (role alert): the empty fields' placeholders ("Select Apartment") must not count.
-          const alerts = page.getByRole('main').getByRole('alert');
-          await alerts.first().waitFor({ timeout: 10_000 }).catch(() => {});
-          const all = (await alerts.allInnerTexts()).map(t => t.trim()).filter(Boolean);
-          const shown = all.join(' | ') || '(none)';
-          expect.soft(all, `"${v.expected}" is shown under the ${v.field} box (exact text from the case)`).toContain(v.expected);
-          const line = form.line(0);
-          test.info().annotations.push({ type: 'observed', description: `missing ${v.missing}: message(s) "${shown}" (expected "${v.expected}"); after Create: Disc. Price ${(await line.discPrice.innerText()).trim()}, Total ${(await line.total.innerText()).trim()}, Grand ${(await form.total('Grand Total').innerText()).trim()}`.replace(/\s+/g, ' ') });
-          await evidence(page, `INV-009_${v.missing.replace(' ', '-')}_step6-message`);
-        });
-
-        const after = await test.step('Check areas: after', () => readCheckAreas(page, apartment, 'This Month', `after-${v.missing.replace(' ', '-')}`, areas));
+        const { before, after } = await checkAreasAround(page, apartment, 'This Month', async () => {
+          await test.step('1-3. Invoices / Debit Note › Add Invoice; Currency MMK, Date today', async () => {
+            await page.goto('/dashboard');
+            await page.getByRole('navigation', { name: 'Primary' }).getByRole('link', { name: 'Invoices / Debit Note' }).click();
+            await page.getByRole('link', { name: 'Add Invoice' }).click();
+            await expect(form.heading).toBeVisible();
+            await expect.soft(form.currency, 'default currency').toHaveText('MMK');
+            await expect.soft(form.date, 'default date').toHaveValue(dmy(today()));
+          });
+          await test.step(`4. Fill the required fields but not ${v.missing}`, async () => {
+            if (v.missing !== 'apartment') await form.chooseApartment(apartment.name);
+            if (v.missing !== 'income category') await form.chooseCategory(INV_001.category);
+            await form.choosePaymentTerms(INV_001.paymentTerms);
+            const oldCoRef = await form.fillOldCoRefIfShown();
+            if (oldCoRef) test.info().annotations.push({ type: 'environment', description: `"Old CoRef No." setting enabled; filled "${oldCoRef}"` });
+          });
+          await test.step(`5. Fill the item${v.missing === 'item description' ? ' without Item Description' : ''} (3% Tax, 2 × 1,500, Discount 10 Ks)`, async () => {
+            const line = form.line(0);
+            await line.fill({ ...INV_001.line, description: v.missing === 'item description' ? undefined : INV_001.line.description, discount: undefined });
+            await form.discountInKs.check();
+            await line.discount.fill('10');
+            await line.discount.blur();
+            // As Old EM (probe inv009-required-fields): the line is calculated before Create.
+            const fig = async (l: import('@playwright/test').Locator) => { const t = (await l.innerText()).trim(); try { return parseAmount(t, 3); } catch { return t; } };
+            await expect.poll(() => fig(line.total), 'line Total (2 × 1,490)').toBe('2980.000');
+            expect.soft(await fig(line.discPrice), 'Disc. Price (1,500 − 10 Ks)').toBe('1490.000');
+            expect.soft(await fig(line.tax), 'Tax (3 % of 2,980)').toBe('89.400');
+            expect.soft(parseAmount((await form.total('Grand Total').innerText()).trim(), 2), 'Grand Total').toBe('3069.40');
+          });
+          await test.step(`6. Click "Create" → "${v.expected}" under the ${v.field} box`, async () => {
+            await form.createButton.click();
+            await page.waitForLoadState('networkidle').catch(() => {});
+            await expect.soft(page, 'no invoice is created').toHaveURL(/\/receivables\/invoices\/new$/);
+            // Field messages only (role alert): the empty fields' placeholders ("Select Apartment") must not count.
+            const alerts = page.getByRole('main').getByRole('alert');
+            await alerts.first().waitFor({ timeout: 10_000 }).catch(() => {});
+            const all = (await alerts.allInnerTexts()).map(t => t.trim()).filter(Boolean);
+            const shown = all.join(' | ') || '(none)';
+            expect.soft(all, `"${v.expected}" is shown under the ${v.field} box (exact text from the case)`).toContain(v.expected);
+            const line = form.line(0);
+            test.info().annotations.push({ type: 'observed', description: `missing ${v.missing}: message(s) "${shown}" (expected "${v.expected}"); after Create: Disc. Price ${(await line.discPrice.innerText()).trim()}, Total ${(await line.total.innerText()).trim()}, Grand ${(await form.total('Grand Total').innerText()).trim()}`.replace(/\s+/g, ' ') });
+            await evidence(page, `INV-009_${v.missing.replace(' ', '-')}_step6-message`);
+          });
+        }, { only: areas, tags: ['before', `after-${v.missing.replace(' ', '-')}`] });
         await compareCheckAreas(before, after);
         await test.step('Check areas: nothing was created (Draft list and pending counter unchanged)', async () => {
           expect.soft(after.draftList, AREAS.draftList).toBe(before.draftList);
@@ -1241,49 +1227,47 @@ test.describe('Invoices · Invoice validation', () => {
           createApartmentWithOwner(page.request, test.info(), addDays(today(), -30)));
         test.info().annotations.push({ type: 'data', description: `${apartment.name} (estate ${apartment.id})` });
         const areas: AreaKey[] = ['draftList', 'pendingInvDn'];
-        const before = await test.step('Check areas: before', () => readCheckAreas(page, apartment, 'This Month', 'before', areas));
-
-        await test.step('1-3. Invoices / Debit Note › Add Invoice; Currency MMK, Date today', async () => {
-          await page.goto('/dashboard');
-          await page.getByRole('navigation', { name: 'Primary' }).getByRole('link', { name: 'Invoices / Debit Note' }).click();
-          await page.getByRole('link', { name: 'Add Invoice' }).click();
-          await expect(form.heading).toBeVisible();
-          await expect.soft(form.currency, 'default currency').toHaveText('MMK');
-          await expect.soft(form.date, 'default date').toHaveValue(dmy(today()));
-        });
-        await test.step('4. Fill the required fields', async () => {
-          await form.chooseApartment(apartment.name);
-          await form.chooseCategory(INV_001.category);
-          await form.choosePaymentTerms(INV_001.paymentTerms);
-          const oldCoRef = await form.fillOldCoRefIfShown();
-          if (oldCoRef) test.info().annotations.push({ type: 'environment', description: `"Old CoRef No." setting enabled; filled "${oldCoRef}"` });
-        });
-        const line = form.line(0);
-        await test.step(`5. Fill the item: 3% Tax, Unit ${v.unit}, Gross price ${v.grossPrice}, Discount 10 Ks`, async () => {
-          await line.fill({ description: INV_001.line.description, taxType: '3% Tax', unit: v.unit, grossPrice: v.grossPrice });
-          await form.discountInKs.check();
-          await line.discount.fill('10');
-          await line.discount.blur();
-          await page.waitForLoadState('networkidle').catch(() => {});
-        });
-        await test.step(`6. Click "Create" → "${v.expected}" under the ${v.field} field`, async () => {
-          const popups: string[] = [];
-          page.on('dialog', async d => { popups.push(`browser dialog: ${d.message()}`); await d.dismiss().catch(() => {}); });
-          await form.createButton.click();
-          await page.waitForLoadState('networkidle').catch(() => {});
-          await expect.soft(page, 'no invoice is created').toHaveURL(/\/receivables\/invoices\/new$/);
-          const fieldMessages = line.root.getByRole('alert');
-          await fieldMessages.first().waitFor({ timeout: 10_000 }).catch(() => {});
-          const shown = (await fieldMessages.allInnerTexts()).map(t => t.trim()).filter(Boolean);
-          expect.soft(shown, `"${v.expected}" is shown under the ${v.field} field (exact text from the case)`).toContain(v.expected);
-          // Anything else that pops up (dialog / toast / page-level alert outside the line): recorded only.
-          const others = (await page.getByRole('alertdialog').or(page.getByRole('dialog')).or(page.getByRole('status')).allInnerTexts())
-            .map(t => t.replace(/\s+/g, ' ').trim()).filter(Boolean);
-          test.info().annotations.push({ type: 'observed', description: `${v.field} 0: field message(s) "${shown.join(' | ') || '(none)'}" (expected "${v.expected}")${[...popups, ...others].length ? `; also shown: ${[...popups, ...others].join(' | ')}` : '; no pop-up'}; Total ${(await line.total.innerText()).replace(/\s+/g, ' ').trim()}` });
-          await evidence(page, `INV-010_${v.field.replace(' ', '-')}-0_step6-message`);
-        });
-
-        const after = await test.step('Check areas: after', () => readCheckAreas(page, apartment, 'This Month', 'after', areas));
+        const { before, after } = await checkAreasAround(page, apartment, 'This Month', async () => {
+          await test.step('1-3. Invoices / Debit Note › Add Invoice; Currency MMK, Date today', async () => {
+            await page.goto('/dashboard');
+            await page.getByRole('navigation', { name: 'Primary' }).getByRole('link', { name: 'Invoices / Debit Note' }).click();
+            await page.getByRole('link', { name: 'Add Invoice' }).click();
+            await expect(form.heading).toBeVisible();
+            await expect.soft(form.currency, 'default currency').toHaveText('MMK');
+            await expect.soft(form.date, 'default date').toHaveValue(dmy(today()));
+          });
+          await test.step('4. Fill the required fields', async () => {
+            await form.chooseApartment(apartment.name);
+            await form.chooseCategory(INV_001.category);
+            await form.choosePaymentTerms(INV_001.paymentTerms);
+            const oldCoRef = await form.fillOldCoRefIfShown();
+            if (oldCoRef) test.info().annotations.push({ type: 'environment', description: `"Old CoRef No." setting enabled; filled "${oldCoRef}"` });
+          });
+          const line = form.line(0);
+          await test.step(`5. Fill the item: 3% Tax, Unit ${v.unit}, Gross price ${v.grossPrice}, Discount 10 Ks`, async () => {
+            await line.fill({ description: INV_001.line.description, taxType: '3% Tax', unit: v.unit, grossPrice: v.grossPrice });
+            await form.discountInKs.check();
+            await line.discount.fill('10');
+            await line.discount.blur();
+            await page.waitForLoadState('networkidle').catch(() => {});
+          });
+          await test.step(`6. Click "Create" → "${v.expected}" under the ${v.field} field`, async () => {
+            const popups: string[] = [];
+            page.on('dialog', async d => { popups.push(`browser dialog: ${d.message()}`); await d.dismiss().catch(() => {}); });
+            await form.createButton.click();
+            await page.waitForLoadState('networkidle').catch(() => {});
+            await expect.soft(page, 'no invoice is created').toHaveURL(/\/receivables\/invoices\/new$/);
+            const fieldMessages = line.root.getByRole('alert');
+            await fieldMessages.first().waitFor({ timeout: 10_000 }).catch(() => {});
+            const shown = (await fieldMessages.allInnerTexts()).map(t => t.trim()).filter(Boolean);
+            expect.soft(shown, `"${v.expected}" is shown under the ${v.field} field (exact text from the case)`).toContain(v.expected);
+            // Anything else that pops up (dialog / toast / page-level alert outside the line): recorded only.
+            const others = (await page.getByRole('alertdialog').or(page.getByRole('dialog')).or(page.getByRole('status')).allInnerTexts())
+              .map(t => t.replace(/\s+/g, ' ').trim()).filter(Boolean);
+            test.info().annotations.push({ type: 'observed', description: `${v.field} 0: field message(s) "${shown.join(' | ') || '(none)'}" (expected "${v.expected}")${[...popups, ...others].length ? `; also shown: ${[...popups, ...others].join(' | ')}` : '; no pop-up'}; Total ${(await line.total.innerText()).replace(/\s+/g, ' ').trim()}` });
+            await evidence(page, `INV-010_${v.field.replace(' ', '-')}-0_step6-message`);
+          });
+        }, { only: areas });
         await compareCheckAreas(before, after);
         await test.step('Check areas: nothing was created (Draft list and pending counter unchanged)', async () => {
           expect.soft(after.draftList, AREAS.draftList).toBe(before.draftList);
@@ -1302,47 +1286,46 @@ test.describe('Invoices · Invoice validation', () => {
         createApartmentWithOwner(page.request, test.info(), addDays(today(), -30)));
       test.info().annotations.push({ type: 'data', description: `${apartment.name} (estate ${apartment.id})` });
       const areas: AreaKey[] = ['draftList', 'pendingInvDn'];
-      const before = await test.step('Check areas: before', () => readCheckAreas(page, apartment, 'This Month', 'before', areas));
-      const data = bigPriceLine('99,999,999,999,999');
-      const line = form.line(0);
+      const { before, after } = await checkAreasAround(page, apartment, 'This Month', async () => {
+        const data = bigPriceLine('99,999,999,999,999');
+        const line = form.line(0);
 
-      await test.step('1-3. Invoices / Debit Note › Add Invoice; Currency MMK, Date today', async () => {
-        await page.goto('/dashboard');
-        await page.getByRole('navigation', { name: 'Primary' }).getByRole('link', { name: 'Invoices / Debit Note' }).click();
-        await page.getByRole('link', { name: 'Add Invoice' }).click();
-        await expect(form.heading).toBeVisible();
-        await expect.soft(form.currency, 'default currency').toHaveText('MMK');
-        await expect.soft(form.date, 'default date').toHaveValue(dmy(today()));
-      });
-      await test.step('4. Fill the required fields', async () => {
-        await form.chooseApartment(apartment.name);
-        await form.chooseCategory(INV_001.category);
-        await form.choosePaymentTerms(INV_001.paymentTerms);
-        const oldCoRef = await form.fillOldCoRefIfShown();
-        if (oldCoRef) test.info().annotations.push({ type: 'environment', description: `"Old CoRef No." setting enabled; filled "${oldCoRef}"` });
-      });
-      await test.step(`5. Fill the item (${data.label})`, async () => {
-        await line.fill({ ...data.input, discount: undefined });
-        await form.discountInKs.check();
-        await line.discount.fill(data.input.discount ?? '');
-        await line.discount.blur();
-        await page.waitForLoadState('networkidle').catch(() => {});
-        const text = async (l: import('@playwright/test').Locator) => (await l.innerText()).replace(/\s+/g, ' ').trim();
-        test.info().annotations.push({ type: 'observed', description: `before Create: Gross Price "${await line.grossPrice.inputValue()}", Total ${await text(line.total)}, Grand Total ${await text(form.total('Grand Total'))}` });
-        await evidence(page, 'INV-013_step5-filled');
-      });
-      await test.step('6. Click "Create" button → Expected 1 + 2: not created, "Amount exceeded maximum limit." under Gross Price', async () => {
-        await form.createButton.click();
-        const message = line.root.getByText('Amount exceeded maximum limit.', { exact: true });
-        await expect.soft(message, '"Amount exceeded maximum limit." under the Gross Price field (exact text from the case)').toBeVisible({ timeout: 15_000 });
-        await page.waitForURL(InvoiceDetailPage.URL, { timeout: 10_000 }).catch(() => {});
-        await expect.soft(page, 'Expected 1: no invoice is created').toHaveURL(/\/receivables\/invoices\/new$/);
-        const alerts = (await page.getByRole('main').getByRole('alert').allInnerTexts()).map(t => t.trim()).filter(Boolean);
-        test.info().annotations.push({ type: 'observed', description: `after Create: page ${new URL(page.url()).pathname}; messages: ${alerts.length ? alerts.join(' | ') : 'none'}` });
-        await evidence(page, 'INV-013_step6-create');
-      });
-
-      const after = await test.step('Check areas: after', () => readCheckAreas(page, apartment, 'This Month', 'after', areas));
+        await test.step('1-3. Invoices / Debit Note › Add Invoice; Currency MMK, Date today', async () => {
+          await page.goto('/dashboard');
+          await page.getByRole('navigation', { name: 'Primary' }).getByRole('link', { name: 'Invoices / Debit Note' }).click();
+          await page.getByRole('link', { name: 'Add Invoice' }).click();
+          await expect(form.heading).toBeVisible();
+          await expect.soft(form.currency, 'default currency').toHaveText('MMK');
+          await expect.soft(form.date, 'default date').toHaveValue(dmy(today()));
+        });
+        await test.step('4. Fill the required fields', async () => {
+          await form.chooseApartment(apartment.name);
+          await form.chooseCategory(INV_001.category);
+          await form.choosePaymentTerms(INV_001.paymentTerms);
+          const oldCoRef = await form.fillOldCoRefIfShown();
+          if (oldCoRef) test.info().annotations.push({ type: 'environment', description: `"Old CoRef No." setting enabled; filled "${oldCoRef}"` });
+        });
+        await test.step(`5. Fill the item (${data.label})`, async () => {
+          await line.fill({ ...data.input, discount: undefined });
+          await form.discountInKs.check();
+          await line.discount.fill(data.input.discount ?? '');
+          await line.discount.blur();
+          await page.waitForLoadState('networkidle').catch(() => {});
+          const text = async (l: import('@playwright/test').Locator) => (await l.innerText()).replace(/\s+/g, ' ').trim();
+          test.info().annotations.push({ type: 'observed', description: `before Create: Gross Price "${await line.grossPrice.inputValue()}", Total ${await text(line.total)}, Grand Total ${await text(form.total('Grand Total'))}` });
+          await evidence(page, 'INV-013_step5-filled');
+        });
+        await test.step('6. Click "Create" button → Expected 1 + 2: not created, "Amount exceeded maximum limit." under Gross Price', async () => {
+          await form.createButton.click();
+          const message = line.root.getByText('Amount exceeded maximum limit.', { exact: true });
+          await expect.soft(message, '"Amount exceeded maximum limit." under the Gross Price field (exact text from the case)').toBeVisible({ timeout: 15_000 });
+          await page.waitForURL(InvoiceDetailPage.URL, { timeout: 10_000 }).catch(() => {});
+          await expect.soft(page, 'Expected 1: no invoice is created').toHaveURL(/\/receivables\/invoices\/new$/);
+          const alerts = (await page.getByRole('main').getByRole('alert').allInnerTexts()).map(t => t.trim()).filter(Boolean);
+          test.info().annotations.push({ type: 'observed', description: `after Create: page ${new URL(page.url()).pathname}; messages: ${alerts.length ? alerts.join(' | ') : 'none'}` });
+          await evidence(page, 'INV-013_step6-create');
+        });
+      }, { only: areas });
       await compareCheckAreas(before, after);
       await test.step('Check areas: nothing was created (Draft list and pending counter unchanged)', async () => {
         expect.soft(after.draftList, AREAS.draftList).toBe(before.draftList);
@@ -1366,55 +1349,53 @@ test.describe('Invoices · Invoice validation', () => {
         createApartmentWithOwner(page.request, test.info(), addDays(now, -30)));
       test.info().annotations.push({ type: 'data', description: `${apartment.name} (estate ${apartment.id}), today ${dmy(now, '/')}` });
       const areas: AreaKey[] = ['draftList', 'pendingInvDn'];
-      const before = await test.step('Check areas: before', () => readCheckAreas(page, apartment, 'This Month', 'before', areas));
+      const { before, after } = await checkAreasAround(page, apartment, 'This Month', async () => {
+        await test.step('1. Click "Invoices / Debit Note" from left menu', async () => {
+          await page.goto('/dashboard');
+          await page.getByRole('navigation', { name: 'Primary' }).getByRole('link', { name: 'Invoices / Debit Note' }).click();
+          await expect(page).toHaveURL(/\/receivables\/invoices$/);
+        });
 
-      await test.step('1. Click "Invoices / Debit Note" from left menu', async () => {
-        await page.goto('/dashboard');
-        await page.getByRole('navigation', { name: 'Primary' }).getByRole('link', { name: 'Invoices / Debit Note' }).click();
-        await expect(page).toHaveURL(/\/receivables\/invoices$/);
-      });
+        await test.step('2. Click "Add invoice" button', async () => {
+          await page.getByRole('link', { name: 'Add Invoice' }).click();
+          await expect(form.heading).toBeVisible();
+        });
 
-      await test.step('2. Click "Add invoice" button', async () => {
-        await page.getByRole('link', { name: 'Add Invoice' }).click();
-        await expect(form.heading).toBeVisible();
-      });
+        await test.step('3. Currency will be MMK', async () => {
+          await expect(form.currency).toHaveText('MMK');
+          // The rest of the test data, so a future date would be the only thing wrong with the invoice.
+          await form.chooseApartment(apartment.name);
+          await form.chooseCategory(INV_001.category);
+          await form.choosePaymentTerms(INV_001.paymentTerms);
+          await form.line(0).fill(INV_001.line);
+        });
 
-      await test.step('3. Currency will be MMK', async () => {
-        await expect(form.currency).toHaveText('MMK');
-        // The rest of the test data, so a future date would be the only thing wrong with the invoice.
-        await form.chooseApartment(apartment.name);
-        await form.chooseCategory(INV_001.category);
-        await form.choosePaymentTerms(INV_001.paymentTerms);
-        await form.line(0).fill(INV_001.line);
-      });
-
-      await test.step('4. Select future date in Date field → future days cannot be selected', async () => {
-        for (const f of futures) {
-          await test.step(`Calendar: ${f.label} (${dmy(f.date, '/')}) is disabled`, async () => {
-            await form.chooseDate.click();
-            await expect(form.calendar).toBeVisible();
-            const day = await form.calendarDay(f.date);
-            // Either the day is shown and disabled, or the calendar cannot reach its month at all.
-            if (await day.count()) await expect.soft(day, `${f.label} on the calendar`).toBeDisabled();
-            else test.info().annotations.push({ type: 'observed', description: `calendar cannot reach ${f.label}'s month` });
-            if (f === futures[0]) await evidence(page, 'INV-002_step4-calendar');
-            await page.keyboard.press('Escape');
-            await expect(form.date, 'date unchanged after the calendar').toHaveValue(dmy(now));
-          });
-          await test.step(`Typed: ${dmy(f.date)} (${f.label}) is not kept`, async () => {
-            await form.date.fill(dmy(f.date));
-            await form.date.blur();
-            await expect.soft(form.date, `typed ${f.label} must not stay in Date`).not.toHaveValue(dmy(f.date));
-            const kept = await form.date.inputValue();
-            test.info().annotations.push({ type: 'observed', description: `typed ${dmy(f.date)} → Date shows "${kept}"` });
-            if (f === futures[0]) await evidence(page, 'INV-002_step4-typed');
-            await form.date.fill(dmy(now));
-            await form.date.blur();
-          });
-        }
-      });
-
-      const after = await test.step('Check areas: after', () => readCheckAreas(page, apartment, 'This Month', 'after', areas));
+        await test.step('4. Select future date in Date field → future days cannot be selected', async () => {
+          for (const f of futures) {
+            await test.step(`Calendar: ${f.label} (${dmy(f.date, '/')}) is disabled`, async () => {
+              await form.chooseDate.click();
+              await expect(form.calendar).toBeVisible();
+              const day = await form.calendarDay(f.date);
+              // Either the day is shown and disabled, or the calendar cannot reach its month at all.
+              if (await day.count()) await expect.soft(day, `${f.label} on the calendar`).toBeDisabled();
+              else test.info().annotations.push({ type: 'observed', description: `calendar cannot reach ${f.label}'s month` });
+              if (f === futures[0]) await evidence(page, 'INV-002_step4-calendar');
+              await page.keyboard.press('Escape');
+              await expect(form.date, 'date unchanged after the calendar').toHaveValue(dmy(now));
+            });
+            await test.step(`Typed: ${dmy(f.date)} (${f.label}) is not kept`, async () => {
+              await form.date.fill(dmy(f.date));
+              await form.date.blur();
+              await expect.soft(form.date, `typed ${f.label} must not stay in Date`).not.toHaveValue(dmy(f.date));
+              const kept = await form.date.inputValue();
+              test.info().annotations.push({ type: 'observed', description: `typed ${dmy(f.date)} → Date shows "${kept}"` });
+              if (f === futures[0]) await evidence(page, 'INV-002_step4-typed');
+              await form.date.fill(dmy(now));
+              await form.date.blur();
+            });
+          }
+        });
+      }, { only: areas });
       await compareCheckAreas(before, after);
       await test.step('Check areas: nothing was created (Draft list and pending counter unchanged)', async () => {
         expect.soft(after.draftList, AREAS.draftList).toBe(before.draftList);
