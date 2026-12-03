@@ -56,6 +56,21 @@ export class InvoiceDetailPage {
     await this.code.waitFor({ timeout: 30_000 });
   }
 
+  /** Draft only: "Remove" opens a dialog "Cancel invoice #<id>" (soft-deletes the draft) with Keep draft · Confirm cancel. */
+  get removeButton(): Locator {
+    return this.page.getByRole('main').getByRole('button', { name: 'Remove', exact: true });
+  }
+
+  /** Remove › Confirm cancel. Returns the dialog's heading and text, as shown before confirming. */
+  async remove(): Promise<string> {
+    await this.removeButton.click();
+    const dialog = this.page.getByRole('dialog').filter({ has: this.page.getByRole('button', { name: 'Confirm cancel' }) });
+    await dialog.waitFor();
+    const text = (await dialog.innerText()).replace(/\s+/g, ' ').trim();
+    await dialog.getByRole('button', { name: 'Confirm cancel' }).click();
+    return text;
+  }
+
   /** Detail URL: /receivables/invoices/70, or /receivables/invoices/drafts/70 when opened from the Draft list. */
   static readonly URL = /\/receivables\/invoices\/(?:drafts\/)?\d+$/;
 

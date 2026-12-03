@@ -93,12 +93,81 @@ export class InvoiceRegisterPage extends InvoiceList {
   }
 
   async filter(type: FilterType, apartment: string): Promise<void> {
-    await this.choose(this.page.getByRole('combobox', { name: 'Filter Type' }), type);
-    await this.page.getByRole('combobox', { name: 'Apartment', exact: true }).click();
+    await this.filterType(type);
+    await this.filterApartment(apartment);
+  }
+
+  /** The four filters (Advance Filter): Filter Type (default Last 30 Days), Building, Apartment, Currency (default MMK). */
+  readonly filterTypeBox = this.page.getByRole('combobox', { name: 'Filter Type' });
+  readonly buildingBox = this.page.getByRole('combobox', { name: 'Building' });
+  readonly apartmentBox = this.page.getByRole('combobox', { name: 'Apartment', exact: true });
+  readonly currencyBox = this.page.getByRole('combobox', { name: 'Currency' });
+  readonly resetButton = this.page.getByRole('button', { name: 'Reset', exact: true });
+  /** "Excel": exports the register with the filters applied (a document job; the browser downloads an .xlsx). */
+  readonly excelButton = this.page.getByRole('main').getByRole('button', { name: 'Excel', exact: true });
+  /** Shown instead of the rows when nothing matches: "No invoices match these filters". */
+  readonly emptyMessage = this.page.getByRole('main').getByText(/^No invoices match/);
+  readonly rowsPerPage = this.page.getByRole('main').getByRole('combobox', { name: 'Rows per page' });
+  /** Column headers of the register table. */
+  readonly headers = this.page.getByRole('main').getByRole('table').getByRole('columnheader');
+
+  async filterType(type: FilterType): Promise<void> {
+    await this.choose(this.filterTypeBox, type);
+    await this.settled();
+  }
+
+  async filterBuilding(building: string): Promise<void> {
+    await this.choose(this.buildingBox, building);
+    await this.page.waitForURL(/[?&]building=\d+/, { timeout: 10_000 }).catch(() => {});
+    await this.settled();
+  }
+
+  /** Apartment opens a dialog with a "Search Apartment" box and a "Suggestions" list. */
+  async filterApartment(apartment: string): Promise<void> {
+    await this.apartmentBox.click();
     const dialog = this.page.getByRole('dialog');
     await dialog.getByRole('combobox', { name: 'Search Apartment' }).fill(apartment);
     await dialog.getByRole('listbox', { name: 'Suggestions' }).getByRole('option', { name: apartment }).first().click();
+    await this.page.waitForURL(/[?&]estate=\d+/, { timeout: 10_000 }).catch(() => {});
     await this.settled();
+  }
+
+  async filterCurrency(currency: string): Promise<void> {
+    await this.choose(this.currencyBox, currency);
+    await this.settled();
+  }
+
+  async reset(): Promise<void> {
+    await this.resetButton.click();
+    await this.settled();
+  }
+
+  /** Number of documents the "Showing 1 to 10 of 78 invoices" status counts; 0 when the empty message shows. */
+  async count(): Promise<number> {
+    await this.status.or(this.emptyMessage).first().waitFor({ timeout: 30_000 });
+    if (await this.emptyMessage.isVisible()) return 0;
+    return Number(/of ([\d,]+)/.exec(await this.status.innerText())?.[1].replace(/,/g, '') ?? NaN);
+  }
+
+  /** Each row's cell texts as shown (innerText: separate lines become spaces), on the current page. Shows up to 100 rows a page first. */
+  async rowCells(): Promise<string[][]> {
+    if (await this.rowsPerPage.isVisible()) {
+      const before = await this.status.innerText().catch(() => '');
+      if ((await this.rowsPerPage.inputValue().catch(() => '100')) !== '100') {
+        await this.rowsPerPage.selectOption('100');
+        await this.page.waitForFunction(([s]) => document.querySelector('main [role="status"]')?.textContent !== s, [before], { timeout: 15_000 }).catch(() => {});
+        await this.settled();
+      }
+    }
+    if (await this.emptyMessage.isVisible()) return [];
+    return this.rows.evaluateAll(rows => rows.map(r => Array.from((r as HTMLTableRowElement).cells, c => ((c as HTMLElement).innerText ?? '').replace(/\s+/g, ' ').trim())));
+  }
+
+  /** Clicks Excel and returns the downloaded file (the export is made on request and can take a while). */
+  async exportExcel(): Promise<import('@playwright/test').Download> {
+    const download = this.page.waitForEvent('download', { timeout: 90_000 });
+    await this.excelButton.click();
+    return download;
   }
 }
 
