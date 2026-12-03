@@ -161,6 +161,19 @@ export class EmRecordsPage {
     return row.getByRole('button', { name: 'Approve', exact: true });
   }
 
+  /** Row's "Edit EM record #<id>" link, which opens the draft (drafts only). */
+  editLink(row: Locator): Locator {
+    return row.getByRole('link', { name: /^Edit EM record #\d+$/ });
+  }
+
+  /** Record id of a draft row, read from its Edit link (/mfo/records/<id>/edit). */
+  async recordId(row: Locator): Promise<number> {
+    const href = (await this.editLink(row).getAttribute('href')) ?? '';
+    const id = /\/mfo\/records\/(\d+)\/edit/.exec(href)?.[1];
+    if (!id) throw new Error(`No record id in the Edit link "${href}"`);
+    return Number(id);
+  }
+
   /** The "Invoice DN-…" link of the row of a debit note. */
   debitNoteLink(code: string): Locator {
     return this.table.getByRole('link', { name: `Invoice ${code}`, exact: true });

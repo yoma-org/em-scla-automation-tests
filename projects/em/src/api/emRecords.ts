@@ -57,3 +57,10 @@ export async function getEstateAreaId(request: APIRequestContext, estateId: numb
   if (!res.ok()) throw new Error(`GET estates/${estateId} → ${res.status()} ${(await res.text()).slice(0, 300)}`);
   return Number((await res.json()).area_id);
 }
+
+/** One EM record by id (GET /api/gw/mfo/:id): its status says whether it is still a draft. */
+export async function getEmRecord(request: APIRequestContext, id: number): Promise<EmRecord> {
+  const res = await request.get(`/api/gw/mfo/${id}`);
+  if (!res.ok()) throw new Error(`GET mfo/${id} → ${res.status()} ${(await res.text()).slice(0, 300)}`);
+  return (await res.json()) as EmRecord;
+}

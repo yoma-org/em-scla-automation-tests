@@ -7,9 +7,10 @@ import { type APIRequestContext } from '@playwright/test';
 import { testCase } from '@helpers/testCase';
 import { evidence } from '@helpers/evidence';
 import { getAreas, type Area } from '@api/areas';
-import { getEmRecords, getEstateAreaId, type EmRecord } from '@api/emRecords';
+import { getEmRecord, getEmRecords, getEstateAreaId, type EmRecord } from '@api/emRecords';
 import { type EmRecordsPage } from '@pages/em/EmRecordsPage';
 import { InvoiceDetailPage } from '@pages/invoices/InvoiceDetailPage';
+import { EmEntryPage } from '@pages/em/EmEntryPage';
 
 interface Scope { zone: Area; building: Area }
 
@@ -17,6 +18,8 @@ interface Scope { zone: Area; building: Area }
 const ddmmyyyy = (iso: string) => iso.split('-').reverse().join('/');
 /** '2026-11' → '11/2026'. */
 const mmyyyy = (month: string) => month.split('-').reverse().join('/');
+/** '1,200.00Ks' / '1200' → 1200. */
+const amount = (text: string) => Number(text.replace(/[^\d.]/g, ''));
 
 /** The active building (and its zone) an apartment is in; null when it has no active building. */
 async function scopeOf(request: APIRequestContext, areas: Area[], estateId: number): Promise<Scope | null> {
@@ -38,9 +41,24 @@ async function approvedRecord(request: APIRequestContext): Promise<{ record: EmR
   throw new Error('unreachable');
 }
 
-/** Picks zone, building and (optionally) month, as a user does, and checks the "Showing …" line. */
-async function filterTo(list: EmRecordsPage, { zone, building }: Scope, month?: string) {
-  await list.goto();
+/** The newest approved EM debit note of each active building (newest building first), with zone and month. */
+async function approvedPerBuilding(request: APIRequestContext): Promise<Array<{ record: EmRecord; month: string } & Scope>> {
+  const areas = await getAreas(request);
+  const out: Array<{ record: EmRecord; month: string } & Scope> = [];
+  for (const record of (await getEmRecords(request, { status: 'APPROVED' })).items) {
+    if (!record.invoice_code) continue;
+    const scope = await scopeOf(request, areas, record.estate_id);
+    if (scope && !out.some(o => o.building.id === scope.building.id)) out.push({ record, month: record.created_business_date.slice(0, 7), ...scope });
+  }
+  return out;
+}
+
+/**
+ * Picks zone, building and (optionally) month, as a user does, and checks the "Showing …" line. `fresh: false`
+ * changes the filters of the list already open instead of opening it again.
+ */
+async function filterTo(list: EmRecordsPage, { zone, building }: Scope, month?: string, fresh = true) {
+  if (fresh) await list.goto();
   await list.selectZone(zone.name);
   await list.selectBuilding(building.name);
   if (month) await list.setMonth(month);
@@ -86,29 +104,63 @@ test.describe('EM · listing & filters', () => {
         for (const row of await list.rows.all()) await expect(list.approveButton(row), 'each draft can be approved').toBeVisible();
         await evidence(page, 'EMF-009_draft-only');
       });
+
+      // Neither New EM nor Old EM shows a status label: a draft is the record that opens on its Edit page (an
+      // approved one has a debit note instead), and the record's own status (GET /mfo/:id) says DRAFT.
+      await test.step('Expected: the first listed EM record is a draft (not approved) when opened', async () => {
+        const [row] = await list.readRows();
+        const id = await list.recordId(list.rows.first());
+        const record = await getEmRecord(page.request, id);
+        expect(record.status, `${row.apartment} (EM record #${id}): status`).toBe('DRAFT');
+        expect(record.invoice_code, `${row.apartment} (EM record #${id}): no debit note`).toBeNull();
+
+        const entry = new EmEntryPage(page);
+        await list.editLink(list.rows.first()).click();
+        await expect(page, `${row.apartment} opens on its Edit page`).toHaveURL(new RegExp(`/mfo/records/${id}/edit$`));
+        await entry.loaded();
+        await expect(entry.apartment).toHaveValue(row.apartment);
+        await expect(entry.months).toHaveValue(row.months);
+        await expect(entry.from).toHaveValue(row.from.replaceAll('/', '-'));
+        await expect(entry.to).toHaveValue(row.to.replaceAll('/', '-'));
+        await expect(entry.monthlyFee).not.toHaveValue('');
+        expect(amount(await entry.monthlyFee.inputValue()), `${row.apartment}: monthly fee`).toBe(amount(row.monthlyFee));
+        await evidence(page, 'EMF-009_draft-opened');
+      });
     });
 
   test('EMF-012 Filter EM list by zone and building',
     testCase({ id: 'EMF-012', source: 'TC_EM_012', priority: 'P2' }),
     async ({ page, emRecordsPage: list }) => {
-      const { record, month, ...scope } = await approvedRecord(page.request);
-      const expected = await getEmRecords(page.request, { areaId: scope.building.id, status: 'APPROVED', month });
+      // Two buildings (in different zones when there are) with approved EM: the list is filtered to one, then the
+      // zone and building are changed to the other, and each time it must show that building's records only.
+      const all = await approvedPerBuilding(page.request);
+      test.skip(all.length === 0, 'No approved EM debit note in an active building on this environment');
+      const first = all[0];
+      const second = all.find(o => o.zone.id !== first.zone.id) ?? all[1];
+      if (!second) test.info().annotations.push({ type: 'not checked', description: 'Changing zone and building: only one active building has approved EM on this environment' });
 
-      await test.step(`1-2. EM › select Zone "${scope.zone.name}" and Building "${scope.building.name}" (month ${mmyyyy(month)})`, async () => {
-        await filterTo(list, scope, month);
-        await list.showAllRows();
-      });
+      for (const [i, { record, month, ...scope }] of [first, second].filter(Boolean).entries()) {
+        const expected = await getEmRecords(page.request, { areaId: scope.building.id, status: 'APPROVED', month });
+        const others = i === 0 ? [] : (await getEmRecords(page.request, { areaId: first.building.id, status: 'APPROVED', month }))
+          .items.map(r => r.invoice_code);
 
-      await test.step('Expected: the EM records of that building are listed', async () => {
-        const rows = await list.readRows();
-        expect(rows.map(r => r.debitNote).sort(), `debit notes of ${scope.building.name} in ${mmyyyy(month)} (API)`)
-          .toEqual(expected.items.map(r => `${r.invoice_code}`).sort());
-        expect(rows.map(r => r.debitNote), 'our record is listed').toContain(record.invoice_code);
-        for (const r of expected.items) {
-          expect(await getEstateAreaId(page.request, r.estate_id), `${r.estate_name} is in ${scope.building.name}`).toBe(scope.building.id);
-        }
-        await evidence(page, 'EMF-012_zone-building');
-      });
+        await test.step(`${i === 0 ? '1-2. EM › select' : 'Change to'} Zone "${scope.zone.name}" and Building "${scope.building.name}" (month ${mmyyyy(month)})`, async () => {
+          await filterTo(list, scope, month, i === 0);
+          await list.showAllRows();
+        });
+
+        await test.step(`Expected: the EM records of ${scope.building.name} are listed`, async () => {
+          const rows = await list.readRows();
+          expect(rows.map(r => r.debitNote).sort(), `debit notes of ${scope.building.name} in ${mmyyyy(month)} (API)`)
+            .toEqual(expected.items.map(r => `${r.invoice_code}`).sort());
+          expect(rows.map(r => r.debitNote), 'our record is listed').toContain(record.invoice_code);
+          for (const code of others) expect(rows.map(r => r.debitNote), `${code} of ${first.building.name} is gone`).not.toContain(code);
+          for (const r of expected.items) {
+            expect(await getEstateAreaId(page.request, r.estate_id), `${r.estate_name} is in ${scope.building.name}`).toBe(scope.building.id);
+          }
+          await evidence(page, `EMF-012_${i === 0 ? 'zone-building' : 'changed-zone-building'}`);
+        });
+      }
     });
 
   test('EMF-014 Search EM by keyword',
