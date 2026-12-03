@@ -56,8 +56,14 @@ async function checkAreasAroundPayment<T>(page: Page, apartment: Apartment, acti
   return { before: locked.before, after, changed: await compareCheckAreas(locked.before, after), result: locked.result };
 }
 
-/** First amount in an area's text ("Accounts Receivable (as of …) 12,345.00 Ks …" → "12345.00"), or null. */
+/**
+ * The MMK amount in an area's text, or null. The Dashboard card lists one block per currency, in no fixed order
+ * ("… ¥ ¥ 0.00 JPY … Ks 4,813,925.13 Ks MMK Current … $ $ 250.00 USD …"): its MMK block is "Ks <amount> Ks MMK".
+ * Other areas show MMK only ("Accounts Receivable 1,370,949.99 Ks"): their first amount.
+ */
 function firstAmount(text: string | undefined): string | null {
+  const mmk = /Ks\s*(-?[\d,]+\.\d{2})\s*Ks\s*MMK\b/.exec(text ?? '');
+  if (mmk) return amountOrNull(mmk[1]);
   for (const m of (text ?? '').matchAll(/-?\(?[\d,]+\.\d{2}\)?(?:\s*Ks)?/g)) {
     const v = amountOrNull(m[0]);
     if (v !== null) return v;
