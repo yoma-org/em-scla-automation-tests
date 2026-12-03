@@ -154,7 +154,7 @@ ${pairHtml ? `<h3>Before / after screens</h3>${pairHtml}` : ''}</section>`;
 // ---- summary ----------------------------------------------------------------------------------------------------
 const nPass = tests.filter(passed).length, nSkip = tests.filter(t => t.status === 'skipped').length, nFail = tests.length - nPass - nSkip;
 const cases = [...new Set(tests.map(caseId))];
-const rows = tests.map((t, i) => `<tr><td><a href="#t${i}">${E(caseId(t))}</a></td><td>${E(variant(t))}</td><td>${E(nameOf(t))}</td>
+const rows = tests.map((t, i) => `<tr><td class="case"><a href="#t${i}">${E(caseId(t))}</a></td><td>${E(variant(t))}</td><td>${E(nameOf(t))}</td>
 <td>${E(annOf(t, 'source').join(', '))}</td><td>${pill(t)}</td><td class="num">${fmt(t.duration)}</td></tr>`).join('');
 const started = data.stats?.startTime ? new Date(data.stats.startTime) : new Date();
 const title = opt('title', `${app.toUpperCase()} automation report`);
@@ -168,7 +168,7 @@ const doc = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta na
 main{max-width:1180px;margin:0 auto;padding:32px 20px 64px}h1{font-size:26px;margin:0 0 4px}h2{font-size:20px;margin:0}h3{font-size:13px;text-transform:uppercase;letter-spacing:.04em;color:var(--mute);margin:22px 0 8px}h4{font-size:14px;margin:22px 0 8px}
 a{color:inherit}.sub,.mute,.meta{color:var(--mute)}.sub{margin:0 0 24px}.name{margin:2px 0 6px}.meta{margin:0;font-size:13.5px}.var{color:var(--mute);font-weight:500}
 section,.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:20px 22px;margin:0 0 20px}
-table{width:100%;border-collapse:collapse;font-size:13.5px}th,td{text-align:left;padding:7px 10px;border-bottom:1px solid var(--line);vertical-align:top}th{color:var(--mute);font-weight:600}td.num{font-variant-numeric:tabular-nums;white-space:nowrap}
+table{width:100%;border-collapse:collapse;font-size:13.5px}th,td{text-align:left;padding:7px 10px;border-bottom:1px solid var(--line);vertical-align:top}th{color:var(--mute);font-weight:600}td.num,td.case{font-variant-numeric:tabular-nums;white-space:nowrap}
 .pill{display:inline-block;padding:1px 10px;border-radius:999px;font-size:12.5px;font-weight:600;white-space:nowrap}.pass{background:var(--passbg);color:var(--pass)}.fail{background:var(--failbg);color:var(--fail)}.skip{background:var(--skipbg);color:var(--skip)}
 .grid{display:grid;grid-template-columns:1fr 1fr;gap:20px}@media(max-width:800px){.grid{grid-template-columns:1fr}}
 ul{margin:0;padding-left:18px}.note li{color:var(--accent)}.steps{margin:0;padding-left:22px}.steps li{padding:3px 0;border-bottom:1px dashed var(--line)}.steps.sub{font-size:13px}.steps li.err>span:first-child{color:var(--fail);font-weight:600}.dur{float:right;color:var(--mute);font-variant-numeric:tabular-nums}
