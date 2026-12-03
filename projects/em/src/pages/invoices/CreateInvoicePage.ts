@@ -135,9 +135,24 @@ export class CreateInvoicePage {
     return value;
   }
 
+  /**
+   * The category list is drawn again while it loads (slow test env): an option found a moment ago can be replaced
+   * before the click lands. Wait for the list to stop changing, and reopen it once more when the click misses.
+   */
   async chooseCategory(name: string): Promise<void> {
-    await this.category.click();
-    await this.page.getByRole('option', { name, exact: true }).click();
+    const option = this.page.getByRole('option', { name, exact: true });
+    for (let attempt = 1; ; attempt++) {
+      await this.category.click();
+      await option.waitFor({ timeout: 20_000 });
+      await this.page.waitForLoadState('networkidle', { timeout: 5_000 }).catch(() => {});
+      try {
+        await option.click({ timeout: 10_000 });
+        return;
+      } catch (e) {
+        if (attempt === 3) throw e;
+        await this.page.keyboard.press('Escape');
+      }
+    }
   }
 
   /** e.g. '+7 days'; the list shows "Loading payment terms…" first. */

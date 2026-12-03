@@ -111,35 +111,47 @@ export class InvoiceRegisterPage extends InvoiceList {
   /** Column headers of the register table. */
   readonly headers = this.page.getByRole('main').getByRole('table').getByRole('columnheader');
 
-  async filterType(type: FilterType): Promise<void> {
-    await this.choose(this.filterTypeBox, type);
+  /**
+   * Runs a filter change and waits until the list has reloaded for it. New EM asks for the rows
+   * (GET /api/gw/invoices?…) a moment after the pick, so "network idle" alone can come before the request and
+   * the old rows would be read. A pick that changes nothing sends no request: then go on after the timeout.
+   */
+  private async reloaded(change: () => Promise<void>): Promise<void> {
+    const response = this.page.waitForResponse(
+      r => /\/api\/gw\/invoices\?/.test(r.url()) && r.request().method() === 'GET', { timeout: 20_000 }).catch(() => null);
+    await change();
+    await response;
     await this.settled();
   }
 
+  async filterType(type: FilterType): Promise<void> {
+    await this.reloaded(() => this.choose(this.filterTypeBox, type));
+  }
+
   async filterBuilding(building: string): Promise<void> {
-    await this.choose(this.buildingBox, building);
-    await this.page.waitForURL(/[?&]building=\d+/, { timeout: 10_000 }).catch(() => {});
-    await this.settled();
+    await this.reloaded(async () => {
+      await this.choose(this.buildingBox, building);
+      await this.page.waitForURL(/[?&]building=\d+/, { timeout: 10_000 }).catch(() => {});
+    });
   }
 
   /** Apartment opens a dialog with a "Search Apartment" box and a "Suggestions" list. */
   async filterApartment(apartment: string): Promise<void> {
-    await this.apartmentBox.click();
-    const dialog = this.page.getByRole('dialog');
-    await dialog.getByRole('combobox', { name: 'Search Apartment' }).fill(apartment);
-    await dialog.getByRole('listbox', { name: 'Suggestions' }).getByRole('option', { name: apartment }).first().click();
-    await this.page.waitForURL(/[?&]estate=\d+/, { timeout: 10_000 }).catch(() => {});
-    await this.settled();
+    await this.reloaded(async () => {
+      await this.apartmentBox.click();
+      const dialog = this.page.getByRole('dialog');
+      await dialog.getByRole('combobox', { name: 'Search Apartment' }).fill(apartment);
+      await dialog.getByRole('listbox', { name: 'Suggestions' }).getByRole('option', { name: apartment }).first().click();
+      await this.page.waitForURL(/[?&]estate=\d+/, { timeout: 10_000 }).catch(() => {});
+    });
   }
 
   async filterCurrency(currency: string): Promise<void> {
-    await this.choose(this.currencyBox, currency);
-    await this.settled();
+    await this.reloaded(() => this.choose(this.currencyBox, currency));
   }
 
   async reset(): Promise<void> {
-    await this.resetButton.click();
-    await this.settled();
+    await this.reloaded(() => this.resetButton.click());
   }
 
   /** Number of documents the "Showing 1 to 10 of 78 invoices" status counts; 0 when the empty message shows. */

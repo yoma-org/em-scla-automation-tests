@@ -1173,10 +1173,12 @@ test.describe('Invoices · Listing', () => {
       });
     });
 
-  // INV-034: the Excel file must hold exactly the rows the list shows for the filters applied. Checked twice: with the
-  // default filters (Last 30 Days, MMK; same count, and the first 100 rows the same and in the same order) and filtered
-  // to our apartment (our approved invoice only). The list read and the export run under the shared-totals lock, so
-  // no test of this run approves a document in between.
+  // INV-034: the Excel file must hold the rows the list shows for the filters applied. Checked twice:
+  // - default filters (Last 30 Days, MMK): the list is shared by everyone on the env, so a document approved between
+  //   reading the list and making the file can add a row. Excel must not have fewer rows than the list counted, and
+  //   every row read from the list must be in Excel with the same cells;
+  // - filtered to our own apartment, which only this test writes to: Excel must hold exactly our approved invoice.
+  // The list read and the export run under the shared-totals lock, so no test of this run approves in between.
   test('INV-034 Export Invoice/Debit Note list to Excel (respects filters)',
     testCase({ id: 'INV-034', source: 'TC_Inv_042', priority: 'P2' }),
     async ({ page, createInvoicePage: form }) => {
@@ -1205,9 +1207,14 @@ test.describe('Invoices · Listing', () => {
         expect.soft(sheet[header], 'Excel columns').toEqual(['Invoice', 'Co.Ref', 'Old Co.Ref', 'Apartment', 'Category', 'Total', 'Paid', 'Due', 'Date', 'Created By', 'Approved By']);
         const data = sheet.slice(header + 1).filter(r => r.some(Boolean));
         test.info().annotations.push({ type: 'observed', description: `${label}: list ${shown.count} document(s), Excel "${shown.file.suggestedFilename()}" ${data.length} row(s); title "${sheet[0]?.[0] ?? ''}"` });
-        expect.soft(data.length, `${label}: Excel rows = documents in the list`).toBe(shown.count);
-        if (all) expect.soft(data, `${label}: Excel rows = list rows`).toEqual(shown.rows);
-        else expect.soft(data.slice(0, shown.rows.length), `${label}: the first ${shown.rows.length} Excel rows = the list's first page`).toEqual(shown.rows);
+        if (all) {
+          expect.soft(data.length, `${label}: Excel rows = documents in the list`).toBe(shown.count);
+          expect.soft(data, `${label}: Excel rows = list rows`).toEqual(shown.rows);
+        } else {
+          expect.soft(data.length, `${label}: Excel rows ≥ documents the list counted (others may add documents meanwhile)`).toBeGreaterThanOrEqual(shown.count);
+          const missing = shown.rows.filter(row => !data.some(r => JSON.stringify(r) === JSON.stringify(row)));
+          expect.soft(missing, `${label}: every list row (${shown.rows.length}) is in Excel with the same cells`).toEqual([]);
+        }
         return data;
       };
       await test.step('2. Click "Excel" button (default filters: Last 30 Days, MMK) → the file holds the list', async () => {
