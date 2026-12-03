@@ -214,11 +214,16 @@ export class InvoiceReportPage extends InvoiceList {
     super(page, '/reports/invoices', page.getByRole('heading', { name: 'Invoices - Debit Note Reports', level: 1 }));
   }
 
-  /** Filter Type, then Building (the apartment name starts with it), then Apartment. */
+  /**
+   * Filter Type, then Building (the apartment name starts with it), then Apartment.
+   * Scoped to the report's own filter box: coming from another list, that list's "Building" filter can still be
+   * on screen for a moment.
+   */
   async filter(type: FilterType, building: string, apartment: string): Promise<void> {
-    await this.choose(this.page.getByRole('combobox', { name: 'Filter Type' }), type);
-    await this.choose(this.page.getByRole('combobox', { name: 'Building' }), building);
-    await this.choose(this.page.getByRole('combobox', { name: 'Apartment', exact: true }), apartment);
+    const box = this.page.getByRole('group', { name: 'Narrow the Invoices report' });
+    await this.choose(box.getByRole('combobox', { name: 'Filter Type' }), type);
+    await this.choose(box.getByRole('combobox', { name: 'Building', exact: true }), building);
+    await this.choose(box.getByRole('combobox', { name: 'Apartment', exact: true }), apartment);
     await this.settled();
   }
 }
