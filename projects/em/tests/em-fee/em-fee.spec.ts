@@ -6,6 +6,7 @@ import { test, expect } from '@fixtures';
 import { type APIRequestContext } from '@playwright/test';
 import { testCase } from '@helpers/testCase';
 import { evidence } from '@helpers/evidence';
+import { pdfText } from '@helpers/pdf';
 import { getAreas, type Area } from '@api/areas';
 import { getEmRecord, getEmRecords, getEstateAreaId, type EmRecord } from '@api/emRecords';
 import { type EmRecordsPage } from '@pages/em/EmRecordsPage';
@@ -263,25 +264,40 @@ test.describe('EM · PDF', () => {
     async ({ page, emRecordsPage: list }) => {
       const { month, ...scope } = await approvedRecord(page.request);
       const expected = await getEmRecords(page.request, { areaId: scope.building.id, status: 'APPROVED', month });
-      test.info().annotations.push({ type: 'not checked', description: `PDF content (${expected.items.map(r => r.invoice_code).join(', ')}): no PDF text parser in the repo` });
+
+      let pdf: Buffer | undefined;
 
       await test.step('1. Click "EM" from left menu (zone, building and month with approved EM)', async () => {
         await filterTo(list, scope, month);
       });
 
       await test.step('2-3. Click "PDF" › "View PDF"  ·  Expected: the PDF of all approved EM is shown', async () => {
-        const pdf = page.context().waitForEvent('response', {
+        const pdfResponse = page.context().waitForEvent('response', {
           predicate: r => /application\/pdf/i.test(r.headers()['content-type'] ?? ''), timeout: 60_000
         }).catch(() => null);
         const popup = page.waitForEvent('popup', { timeout: 15_000 }).catch(() => null);
         await (await list.viewPdfItem()).click();
-        const [response, tab] = await Promise.all([pdf, popup]);
+        const [response, tab] = await Promise.all([pdfResponse, popup]);
         test.info().annotations.push({ type: 'observed', description: `View PDF: tab ${tab ? 'opened' : 'none'}; PDF ${response ? decodeURIComponent(response.url().split('?')[0]) : 'none'}` });
         expect(response, 'a PDF is served').not.toBeNull();
         expect(response!.status(), 'PDF response status').toBe(200);
         expect(decodeURIComponent(response!.url().split('?')[0]), `bulk EM PDF of ${scope.building.name}, ${mmyyyy(month)}`)
           .toContain(`BULK_EM_INVOICE_PDF/${scope.building.id}/${month}.pdf`);
         if (tab) await tab.screenshot({ timeout: 15_000 }).then(body => test.info().attach('EMF-011_view-pdf', { body, contentType: 'image/png' }), () => {});
+        // Shown in a new tab, the response has no body to read: fetch the same (signed) URL again.
+        pdf = await response!.body().catch(() => undefined);
+        if (!pdf?.length) pdf = await (await page.request.get(response!.url())).body();
+        await test.info().attach('EMF-011_bulk.pdf', { body: pdf, contentType: 'application/pdf' });
+      });
+
+      // Each approved EM debit note is printed in the debit note (invoice) layout, as one PDF opened from the list
+      // shows it (EMF-010): "Debit Note No. : #DN-…" with its apartment and amount.
+      await test.step(`Expected: every approved EM of ${scope.building.name}, ${mmyyyy(month)} is in the PDF as its debit note`, async () => {
+        test.fail(true, 'Bulk View PDF lists the EM records (MFO #id) instead of their debit notes in the invoice layout');
+        const text = await pdfText(pdf!);
+        for (const r of expected.items) {
+          expect(text, `${r.invoice_code} (${r.estate_name}) in the invoice layout`).toContain(`Debit Note No. : #${r.invoice_code}`);
+        }
       });
     });
 });
