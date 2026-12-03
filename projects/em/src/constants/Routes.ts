@@ -28,6 +28,8 @@ export const Routes = {
   categories: (kind: CategoryKind) => `/settings/${kind}-categories`,
   categoryEdit: (kind: CategoryKind, id: number | string) => `/settings/${kind}-categories/${id}/edit`,
   arWorklist: '/receivables/worklist',
+  /** Manage EM (Estate Management fee records). */
+  emRecords: '/mfo/records',
   fundingReceived: '/accounts/funding-received',
   cashOutflows: '/accounts/outflows',
   contacts: '/estates/contacts',

@@ -31,6 +31,7 @@ import { ReportCategoryFilter } from '@pages/reports/ReportCategoryFilter';
 import { PaymentMethodPickers } from '@pages/payments/PaymentMethodPickers';
 import { UoPricingPage } from '@pages/settings/UoPricingPage';
 import { CashOutflowPage } from '@pages/accounts/CashOutflowPage';
+import { EmRecordsPage } from '@pages/em/EmRecordsPage';
 
 type PageFixtures = {
   cashTransfersPage: CashTransfersPage;
@@ -68,6 +69,7 @@ type PageFixtures = {
   paymentMethodPickers: PaymentMethodPickers;
   uoPricingPage: UoPricingPage;
   cashOutflowPage: CashOutflowPage;
+  emRecordsPage: EmRecordsPage;
 };
 
 export const test = base.extend<PageFixtures>({
@@ -76,6 +78,9 @@ export const test = base.extend<PageFixtures>({
   },
   cashOutflowPage: async ({ page }, use) => {
     await use(new CashOutflowPage(page));
+  },
+  emRecordsPage: async ({ page }, use) => {
+    await use(new EmRecordsPage(page));
   },
   loginPage: async ({ page }, use) => {
     await use(new LoginPage(page));
