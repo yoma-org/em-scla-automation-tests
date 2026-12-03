@@ -2,7 +2,8 @@
 // opened from Apartment › Invoices › [Make Payment] or Contact › Unpaid Invoices › [Make Payment].
 // Form "Make payment": Invoice Currency Type · Location · Pay in $ · Payment Method · Received In · Received Amount (MMK) ·
 // Remark; table "Open invoices" (one row per open invoice: amount box + [Pay <code> in full]); Credit To Wallet; [Confirm].
-// After Confirm the page shows "Payment posted — RV-…".
+// After Confirm the page shows "Payment posted — RV-…", one "Invoice #<id> — <status>" line per invoice paid, and
+// "Wallet credit: <amount>" (or "Paid from the wallet: <amount>" for a WP).
 import { expect, type Locator, type Page } from '@playwright/test';
 
 export class MakePaymentPage {
@@ -55,21 +56,32 @@ export class MakePaymentPage {
   }
 
   /**
-   * Opens a combobox and picks the first of `preferred` it lists (the case's test data), else its first option.
-   * Returns the chosen option's text and whether it was a preferred one, so the test can record a substitute.
+   * Opens a combobox and picks the first of `wanted` it lists (the case's test data). The case is blocked when the
+   * environment lists none of them: it throws instead of picking another option, so the run never passes on data
+   * the case did not ask for. Returns the chosen option's text.
    */
-  async choose(combobox: Locator, preferred: (string | RegExp)[]): Promise<{ chosen: string; preferred: boolean; options: string[] }> {
+  async choose(combobox: Locator, wanted: (string | RegExp)[]): Promise<string> {
     await combobox.click();
     const listbox = this.page.getByRole('listbox');
     const options = listbox.getByRole('option');
     await expect(options.first()).toBeVisible({ timeout: 30_000 });
     const names = (await options.allInnerTexts()).map(t => t.replace(/\s+/g, ' ').trim());
-    const match = (n: string) => preferred.some(p => (typeof p === 'string' ? n === p : p.test(n)));
-    const index = names.findIndex(match);
-    const pick = index >= 0 ? index : 0;
-    await options.nth(pick).click();
+    const index = names.findIndex(n => wanted.some(p => (typeof p === 'string' ? n === p : p.test(n))));
+    if (index < 0) {
+      await this.page.keyboard.press('Escape');
+      throw new Error(`BLOCKED: test data ${wanted.map(String).join(' / ')} is not on this environment (the list shows ${names.join(', ')})`);
+    }
+    await options.nth(index).click();
     await expect(listbox).toBeHidden();
-    return { chosen: names[pick], preferred: index >= 0, options: names };
+    return names[index];
+  }
+
+  /**
+   * The posted receipt, whitespace collapsed: "Payment posted — RV-… Invoice #<id> — PAID Wallet credit: 0.00 Ks"
+   * ("Paid from the wallet: 10,000.00 Ks" in place of "Wallet credit: …" for a WP).
+   */
+  async postedText(): Promise<string> {
+    return (await this.posted.locator('xpath=..').innerText()).replace(/\s+/g, ' ').trim();
   }
 
   /** Voucher from the posted message: "RV-…" (cash, bank, cheque…) or "WP-…" (paid from the wallet). */

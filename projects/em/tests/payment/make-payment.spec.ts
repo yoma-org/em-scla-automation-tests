@@ -6,8 +6,8 @@
 // Shared totals (Dashboard AR, AR total) are read before and after the payment under the same lock the invoice tests
 // use, so the payment is the only document of this run between the two reads.
 //
-// Test data the environment may not have: Location "MO - A5" and Received In "CB Bank" (cases). When the environment
-// lists neither, the first location / first MMK account is used and an `environment` annotation names the substitute.
+// Test data the environment must have: Location "MO - A5" and Received In "CB Bank" (cases). When it does not list
+// them, the case is blocked (fails at step 3 with "BLOCKED: …"): it never passes on another location or account.
 // Amounts are whole numbers on purpose: 2-decimal invoice totals hit BUG-01 (EM-93, rounding), which these cases
 // do not test.
 import { test, expect } from '@fixtures';
@@ -71,6 +71,20 @@ function firstAmount(text: string | undefined): string | null {
   return null;
 }
 
+/** "990000.00" → a pattern for "990,000.00" as the screens print it. */
+function moneyPattern(amount: string): string {
+  const [whole, cents = '00'] = amount.split('.');
+  return `${whole.replace(/\B(?=(\d{3})+(?!\d))/g, ',')}\\.${cents}`;
+}
+
+/**
+ * A row of the invoice register or the Report – Invoices list: "<code> … Total · Paid · Due" (both list them in this
+ * order, with or without the "Ks" mark).
+ */
+function totalsRow(code: string, total: string, paid: string, due: string): RegExp {
+  return new RegExp(`${code}.*${[total, paid, due].map(moneyPattern).join('(?: Ks)? ')}`);
+}
+
 /** Dashboard AR and the AR total go down by exactly `paid` ("10000.00"). */
 function expectSharedArDrop(before: Snapshot, after: Snapshot, changed: AreaKey[], paid: string): void {
   for (const k of ['dashboardAr', 'arTotal'] as const) {
@@ -93,10 +107,23 @@ async function setup(page: Page, label: string): Promise<{ apartment: Apartment;
   });
 }
 
+/**
+ * From the Dashboard: a left-menu entry, then its register's Keyword Search for `name`, then the row's profile icon
+ * ("Open apartment …" / "Open contact …") that links to `href`.
+ */
+async function openFromLeftMenu(page: Page, menu: 'Apartments' | 'Contacts', listUrl: RegExp, name: string, href: string): Promise<void> {
+  await page.goto(Routes.dashboard);
+  await page.getByRole('navigation', { name: 'Primary' }).getByRole('link', { name: menu, exact: true }).click();
+  await expect(page).toHaveURL(listUrl);
+  await page.getByRole('searchbox', { name: 'Keyword Search' }).fill(name);
+  await page.getByRole('link', { name: /^Open (apartment|contact) / }).and(page.locator(`[href="${href}"]`)).click();
+  await expect(page).toHaveURL(new RegExp(`${href}(\\?|$)`));
+}
+
 /** Steps 1-2 from Apartment › Invoices › [Make Payment]. */
 async function openFromApartment(page: Page, form: MakePaymentPage, apartment: Apartment): Promise<void> {
   await test.step('1. Click "Apartment" from left menu and click manage button of the apartment', async () => {
-    await page.goto(Routes.apartment(apartment.id));
+    await openFromLeftMenu(page, 'Apartments', /\/estates$/, apartment.name, Routes.apartment(apartment.id));
     await expect(page.getByRole('tablist', { name: 'Apartment sections' })).toBeVisible();
   });
   await test.step('2. Click "Invoice" tab and click "Make Payment" button', async () => {
@@ -108,8 +135,8 @@ async function openFromApartment(page: Page, form: MakePaymentPage, apartment: A
 
 /** Steps 1-2 from Contact › Unpaid Invoices › [Make Payment] (a menu with one link per apartment of the contact). */
 async function openFromContact(page: Page, form: MakePaymentPage, apartment: Apartment): Promise<void> {
-  await test.step('1. Open the owner contact', async () => {
-    await page.goto(Routes.contact(apartment.owner.id));
+  await test.step('1. Click "Contacts" from left menu and open the owner contact', async () => {
+    await openFromLeftMenu(page, 'Contacts', /\/estates\/contacts$/, apartment.owner.name, Routes.contact(apartment.owner.id));
     await expect(page.getByRole('tab', { name: /^Unpaid Invoices/ })).toBeVisible();
   });
   await test.step('2. Click "Unpaid Invoice" tab and click "Make Payment" button', async () => {
@@ -129,6 +156,8 @@ interface PayOptions {
   line: string;
   /** What Credit To Wallet must show (overpayment), e.g. "990000.00". */
   credit?: string;
+  /** The invoice's status in the posted message: PAID / PARTIALLY_PAID. */
+  status: Invoice['status'];
   tag: string;
 }
 
@@ -137,18 +166,14 @@ async function paySteps(page: Page, form: MakePaymentPage, invoice: Invoice, o: 
   const code = invoice.code!;
   await test.step(`3. Select Currency, Location, Payment Method${o.method === 'Wallet' ? '' : ' and Received In account'}`, async () => {
     await expect.soft(form.currency, 'Invoice Currency Type').toHaveText(/^MMK\b/);
+    // choose() blocks the case when the environment lacks the case's location or account.
     const location = await form.choose(form.location, CASE.location);
-    if (!location.preferred) test.info().annotations.push({ type: 'environment', description: `Location "${CASE.location[0]}" (case) is not on the environment (lists ${location.options.join(', ')}); used "${location.chosen}"` });
     if (o.method === 'Cash') await expect(form.paymentMethod, 'Payment Method (Cash is the default)').toHaveText('Cash');
     else await form.choose(form.paymentMethod, [o.method]);
     let account = '—';
     if (o.method === 'Wallet') await expect.soft(form.receivedIn, 'Received In is hidden when paying from the wallet').toHaveCount(0);
-    else {
-      const picked = await form.choose(form.receivedIn, CASE.receivedIn);
-      if (!picked.preferred) test.info().annotations.push({ type: 'environment', description: `Received In "CB Bank" (case) is not on the environment (lists ${picked.options.join(', ')}); used "${picked.chosen}"` });
-      account = picked.chosen;
-    }
-    test.info().annotations.push({ type: 'data', description: `Location "${location.chosen}", Payment Method "${o.method}", Received In "${account}"` });
+    else account = await form.choose(form.receivedIn, CASE.receivedIn);
+    test.info().annotations.push({ type: 'data', description: `Location "${location}", Payment Method "${o.method}", Received In "${account}"` });
   });
 
   await test.step(o.received ? `4. Enter received amount ${o.received} MMK` : `4. Select invoice ${code} to pay`, async () => {
@@ -171,7 +196,13 @@ async function paySteps(page: Page, form: MakePaymentPage, invoice: Invoice, o: 
     await form.confirmButton.click();
     await expect(form.posted, '"Payment posted — <voucher>"').toBeVisible({ timeout: 30_000 });
     const voucher = await form.voucherCode();
-    test.info().annotations.push({ type: 'data', description: `posted ${voucher}` });
+    const message = await form.postedText();
+    test.info().annotations.push({ type: 'data', description: `posted: ${message}` });
+    expect.soft(voucher, 'voucher kind').toMatch(o.method === 'Wallet' ? /^WP-/ : /^RV-/);
+    expect.soft(message, `posted message: invoice ${code} is ${o.status}`).toMatch(new RegExp(`Invoice #${invoice.id} — ${o.status}\\b`));
+    // A WP states what left the wallet; a receipt states what it credited to the wallet (0.00 when nothing was over).
+    if (o.method === 'Wallet') expect.soft(message, 'posted message: paid from the wallet').toMatch(new RegExp(`Paid from the wallet: ${moneyPattern(o.line)}`));
+    else expect.soft(message, 'posted message: wallet credit').toMatch(new RegExp(`Wallet credit: ${moneyPattern(o.credit ?? '0.00')}`));
     await evidence(page, `${o.tag}_step5-posted`);
     return voucher;
   });
@@ -186,10 +217,23 @@ async function expectInvoice(page: Page, invoice: Invoice, status: Invoice['stat
   });
 }
 
-async function expectInRecentReceipts(page: Page, rv: string, tag: string): Promise<void> {
-  await test.step(`${rv} is listed in Cash Received › Recent Receipts`, async () => {
+/**
+ * The voucher's rows in Cash Received › Recent Receipts: exactly one row per amount (a receipt is a row per
+ * allocation, EM-101 / EM-102), and for a WP the "Paid from wallet · no cash" mark with "Wallet" as the account (EM-134).
+ */
+async function expectInRecentReceipts(page: Page, voucher: string, amounts: string[], tag: string): Promise<void> {
+  const wp = voucher.startsWith('WP-');
+  await test.step(`${voucher} is listed in Cash Received › Recent Receipts: ${amounts.length} row(s), ${amounts.join(' + ')}`, async () => {
     await page.goto('/accounts/inflows');
-    await expect.soft(page.getByRole('row', { name: new RegExp(`\\b${rv}\\b`) }).first(), `${rv} in Recent Receipts`).toBeVisible({ timeout: 30_000 });
+    const rows = page.getByRole('row').filter({ hasText: new RegExp(`\\b${voucher}\\b`) });
+    await expect.soft(rows.first(), `${voucher} in Recent Receipts`).toBeVisible({ timeout: 30_000 });
+    await expect.soft(rows, `${voucher}: one row per allocation, no extra rows`).toHaveCount(amounts.length);
+    for (const amount of amounts)
+      await expect.soft(rows.filter({ hasText: new RegExp(`(^|[^\\d,])${moneyPattern(amount)}`) }), `${voucher}: a row of ${amount}`).toHaveCount(1);
+    if (wp) {
+      await expect.soft(rows.first(), `${voucher}: marked "Paid from wallet · no cash"`).toContainText('Paid from wallet · no cash');
+      await expect.soft(rows.first(), `${voucher}: Received In is the wallet`).toContainText('Wallet');
+    }
     await evidence(page, `${tag}_recent-receipts`);
   });
 }
@@ -229,17 +273,18 @@ test.describe('Make Payment', () => {
       const form = new MakePaymentPage(page);
       const { before, after, changed, result: rv } = await checkAreasAroundPayment(page, apartment, async () => {
         await (entry === 'Apartment' ? openFromApartment : openFromContact)(page, form, apartment);
-        return paySteps(page, form, invoice, { method: 'Cash', received: CASE.invoice, line: '10000.00', tag });
+        return paySteps(page, form, invoice, { method: 'Cash', received: CASE.invoice, line: '10000.00', status: 'PAID', tag });
       });
 
       await expectInvoice(page, invoice, 'PAID', '10000.00', '0.00');
-      await expectInRecentReceipts(page, rv, tag);
+      await expectInRecentReceipts(page, rv, ['10000.00'], tag);
       await test.step('Expected 1 and 3: SOA, invoice and AR check areas', async () => {
         expect.soft(after.apartmentSoa, `${AREAS.apartmentSoa}: a payment line is added`).toMatch(new RegExp(`Payment Received ${rv}\\b`));
         expect.soft(after.apartmentSoa, `${AREAS.apartmentSoa}: nothing due after a full payment`).toMatch(/Balance Due:\s*0\.00/);
         expect.soft(after.apartmentInvoices, `${AREAS.apartmentInvoices}: invoice is Paid`).toMatch(new RegExp(`${invoice.code}.*\\bPaid\\b`));
         // The register has no Status column: Total · Paid · Due.
-        expect.soft(after.invoiceList, `${AREAS.invoiceList}: Total 10,000 · Paid 10,000 · Due 0`).toMatch(new RegExp(`${invoice.code}.*10,000\\.00 Ks 10,000\\.00 Ks 0\\.00 Ks`));
+        expect.soft(after.invoiceList, `${AREAS.invoiceList}: Total 10,000 · Paid 10,000 · Due 0`).toMatch(totalsRow(invoice.code!, '10000.00', '10000.00', '0.00'));
+        expect.soft(after.report, `${AREAS.report}: Total 10,000 · Paid 10,000 · Due 0`).toMatch(totalsRow(invoice.code!, '10000.00', '10000.00', '0.00'));
         expect.soft(after.arList, `${AREAS.arList}: the apartment owes nothing`).toBe('0 rows');
         expect.soft(after.apartmentSummary, `${AREAS.apartmentSummary}: AR 0`).toMatch(/^Accounts Receivable 0\.00 Ks/);
         expect.soft(after.contactSummary, `${AREAS.contactSummary}: AR 0`).toMatch(/^Accounts Receivable 0\.00 Ks/);
@@ -257,20 +302,23 @@ test.describe('Make Payment', () => {
       const form = new MakePaymentPage(page);
       const { before, after, changed, result: rv } = await checkAreasAroundPayment(page, apartment, async () => {
         await openFromApartment(page, form, apartment);
-        return paySteps(page, form, invoice, { method: 'Cash', received: '1000', line: '1000.00', tag });
+        return paySteps(page, form, invoice, { method: 'Cash', received: '1000', line: '1000.00', status: 'PARTIALLY_PAID', tag });
       });
 
       await expectInvoice(page, invoice, 'PARTIALLY_PAID', '1000.00', '9000.00');
-      await expectInRecentReceipts(page, rv, tag);
+      await expectInRecentReceipts(page, rv, ['1000.00'], tag);
       await test.step('Expected 1, 3 and 4: SOA, invoice status Partial Paid, due and AR reduced by 1,000', async () => {
         expect.soft(after.apartmentSoa, `${AREAS.apartmentSoa}: a payment line is added`).toMatch(new RegExp(`Payment Received ${rv}\\b`));
         expect.soft(after.apartmentSoa, `${AREAS.apartmentSoa}: 9,000 still due`).toMatch(/Balance Due:\s*9,000\.00/);
         expect.soft(after.apartmentInvoices, `${AREAS.apartmentInvoices}: invoice is partially paid, 9,000 due`).toMatch(new RegExp(`${invoice.code}.*9,000\\.00 Ks.*\\bPartial`, 'i'));
-        expect.soft(after.invoiceList, `${AREAS.invoiceList}: Total 10,000 · Paid 1,000 · Due 9,000`).toMatch(new RegExp(`${invoice.code}.*10,000\\.00 Ks 1,000\\.00 Ks 9,000\\.00 Ks`));
+        expect.soft(after.invoiceList, `${AREAS.invoiceList}: Total 10,000 · Paid 1,000 · Due 9,000`).toMatch(totalsRow(invoice.code!, '10000.00', '1000.00', '9000.00'));
+        expect.soft(after.report, `${AREAS.report}: Total 10,000 · Paid 1,000 · Due 9,000`).toMatch(totalsRow(invoice.code!, '10000.00', '1000.00', '9000.00'));
         expect.soft(after.arList, `${AREAS.arList}: the apartment still owes 9,000`).toMatch(/^1 row\(s\): .*9,000\.00 Ks/);
+        expect.soft(after.arList, `${AREAS.arList}: Status "Partially paid"`).toMatch(new RegExp(`${invoice.code}.*\\bPartially paid\\b`));
         expect.soft(after.apartmentSummary, `${AREAS.apartmentSummary}: AR 9,000`).toMatch(/^Accounts Receivable 9,000\.00 Ks/);
         expect.soft(after.contactSummary, `${AREAS.contactSummary}: AR 9,000`).toMatch(/^Accounts Receivable 9,000\.00 Ks/);
         expect.soft(after.contactUnpaid, `${AREAS.contactUnpaid}: the invoice is still unpaid`).toMatch(/^Unpaid Invoices \(1\) \| 1 row\(s\):/);
+        expect.soft(after.contactUnpaid, `${AREAS.contactUnpaid}: 9,000 due, Status "Partially paid"`).toMatch(new RegExp(`${invoice.code}.*9,000\\.00.*\\bPartially paid\\b`));
         expectSharedArDrop(before, after, changed, '1000.00');
       });
     });
@@ -291,24 +339,27 @@ test.describe('Make Payment', () => {
       const form = new MakePaymentPage(page);
       const { before, after, changed, result: wp } = await checkAreasAroundPayment(page, apartment, async () => {
         await openFromApartment(page, form, apartment);
-        return paySteps(page, form, invoice, { method: 'Wallet', line: '10000.00', tag });
+        return paySteps(page, form, invoice, { method: 'Wallet', line: '10000.00', status: 'PAID', tag });
       });
 
       await test.step('Expected 3: a WP voucher is created', async () => {
         expect.soft(wp, 'voucher of a wallet payment').toMatch(/^WP-/);
-        // Expected 2 asks for a new RV in Cash Received: a payment from the wallet receives no cash, so none is
-        // created; the cash came in with the recharge RV (setup). Recorded, not checked.
-        test.info().annotations.push({ type: 'observed', description: `wallet payment posted ${wp}; the only RV is the recharge ${recharge} (setup)` });
+        test.info().annotations.push({ type: 'data', description: `wallet payment posted ${wp}; the cash came in with the recharge ${recharge} (setup)` });
       });
+      // Expected 2: a payment from the wallet receives no cash, so no new RV; Cash Received lists the WP itself,
+      // marked "Paid from wallet · no cash" (EM-134 / R349).
+      await expectInRecentReceipts(page, wp, ['10000.00'], tag);
       await expectInvoice(page, invoice, 'PAID', '10000.00', '0.00');
       await expectWallet(page, apartment, '0.00', wp, tag);
       await test.step('Expected 1 and 4: SOA, invoice status and AR', async () => {
         expect.soft(after.apartmentSoa, `${AREAS.apartmentSoa}: nothing due after the payment`).toMatch(/Balance Due:\s*0\.00/);
         expect.soft(after.apartmentSoa, `${AREAS.apartmentSoa}: a payment line is added`).not.toBe(before.apartmentSoa);
         expect.soft(after.apartmentInvoices, `${AREAS.apartmentInvoices}: invoice is Paid`).toMatch(new RegExp(`${invoice.code}.*\\bPaid\\b`));
-        expect.soft(after.invoiceList, `${AREAS.invoiceList}: Total 10,000 · Paid 10,000 · Due 0`).toMatch(new RegExp(`${invoice.code}.*10,000\\.00 Ks 10,000\\.00 Ks 0\\.00 Ks`));
+        expect.soft(after.invoiceList, `${AREAS.invoiceList}: Total 10,000 · Paid 10,000 · Due 0`).toMatch(totalsRow(invoice.code!, '10000.00', '10000.00', '0.00'));
+        expect.soft(after.report, `${AREAS.report}: Total 10,000 · Paid 10,000 · Due 0`).toMatch(totalsRow(invoice.code!, '10000.00', '10000.00', '0.00'));
         expect.soft(after.arList, `${AREAS.arList}: the apartment owes nothing`).toBe('0 rows');
         expect.soft(after.apartmentSummary, `${AREAS.apartmentSummary}: AR 0`).toMatch(/^Accounts Receivable 0\.00 Ks/);
+        expect.soft(after.contactSummary, `${AREAS.contactSummary}: AR 0`).toMatch(/^Accounts Receivable 0\.00 Ks/);
         expect.soft(after.contactUnpaid, AREAS.contactUnpaid).toBe('Unpaid Invoices (0) | 0 rows');
         expectSharedArDrop(before, after, changed, '10000.00');
       });
@@ -324,18 +375,27 @@ test.describe('Make Payment', () => {
       const form = new MakePaymentPage(page);
       const { before, after, changed, result: rv } = await checkAreasAroundPayment(page, apartment, async () => {
         await openFromApartment(page, form, apartment);
-        return paySteps(page, form, invoice, { method: 'Cash', received: '1000000', line: '10000.00', credit: '990000.00', tag });
+        return paySteps(page, form, invoice, { method: 'Cash', received: '1000000', line: '10000.00', credit: '990000.00', status: 'PAID', tag });
       });
 
       await expectInvoice(page, invoice, 'PAID', '10000.00', '0.00');
-      await expectInRecentReceipts(page, rv, tag);
+      // One receipt, a row per allocation: 10,000 to the invoice and 990,000 to the wallet.
+      await expectInRecentReceipts(page, rv, ['10000.00', '990000.00'], tag);
       await expectWallet(page, apartment, '990000.00', rv, tag);
       await test.step('Expected 1 and 3: SOA, invoice status and AR', async () => {
         expect.soft(after.apartmentSoa, `${AREAS.apartmentSoa}: a payment line is added`).toMatch(new RegExp(`Payment Received ${rv}\\b`));
         expect.soft(after.apartmentSoa, `${AREAS.apartmentSoa}: nothing due after the payment`).toMatch(/Balance Due:\s*0\.00/);
+        // EM-101 / R341: the SOA shows what the payment PAID. The 990,000 sent on to the wallet is no row: one
+        // "Payment Received" line, no residue / wallet recharge line, no 1,000,000 or 990,000 figure.
+        expect.soft(after.apartmentSoa.match(/Payment Received/g) ?? [], `${AREAS.apartmentSoa}: one payment line, no extra rows`).toHaveLength(1);
+        expect.soft(after.apartmentSoa, `${AREAS.apartmentSoa}: no wallet residue line`).not.toMatch(/Wallet recharge|OVERPAYMENT_RESIDUE|Deposit add/i);
+        expect.soft(after.apartmentSoa, `${AREAS.apartmentSoa}: the overpayment is not on the statement`).not.toMatch(/(^|[^\d,])(1,000,000|990,000)\.00/);
         expect.soft(after.apartmentInvoices, `${AREAS.apartmentInvoices}: invoice is Paid`).toMatch(new RegExp(`${invoice.code}.*\\bPaid\\b`));
+        expect.soft(after.invoiceList, `${AREAS.invoiceList}: Total 10,000 · Paid 10,000 · Due 0`).toMatch(totalsRow(invoice.code!, '10000.00', '10000.00', '0.00'));
+        expect.soft(after.report, `${AREAS.report}: Total 10,000 · Paid 10,000 · Due 0`).toMatch(totalsRow(invoice.code!, '10000.00', '10000.00', '0.00'));
         expect.soft(after.arList, `${AREAS.arList}: the apartment owes nothing`).toBe('0 rows');
         expect.soft(after.apartmentSummary, `${AREAS.apartmentSummary}: AR 0`).toMatch(/^Accounts Receivable 0\.00 Ks/);
+        expect.soft(after.contactSummary, `${AREAS.contactSummary}: AR 0`).toMatch(/^Accounts Receivable 0\.00 Ks/);
         expect.soft(after.contactUnpaid, AREAS.contactUnpaid).toBe('Unpaid Invoices (0) | 0 rows');
         // Only the invoice's 10,000 leaves AR; the 990,000 goes to the wallet.
         expectSharedArDrop(before, after, changed, '10000.00');
