@@ -30,7 +30,7 @@ on:
       module:
         description: 'Module (folder in projects/em/tests/): all, or one module only'
         type: choice
-        options: [all, invoice, settings, sanity]
+        options: [all, invoice, settings, em-fee, sanity]
         default: all
       comment:
         description: 'Comment the result on the Jira issues in the tags (@EM-…)'
