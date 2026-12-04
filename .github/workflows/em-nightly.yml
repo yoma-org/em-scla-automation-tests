@@ -1,0 +1,30 @@
+# EM nightly: the automated modules, every night on em-test. Steps: em-run-tests.yml.
+# Scope for now: the Make Payment module (PAY-001/003/005/007). Widen "module" / "tags" as modules are added.
+#
+# Runner: the repository variable EM_NIGHTLY_RUNNER (Settings → Secrets and variables → Actions → Variables).
+#   unset or "github"  GitHub-hosted ubuntu-latest (works today)
+#   "self-hosted"      our own machine with the labels self-hosted + em-runner, once it is registered
+#
+# 20:00 UTC = 03:00 Vietnam: after E2E (18:00) and Saturday's regression (18:00) have started, so two runs rarely
+# post on em-test at the same time (the payment tests check shared totals such as Dashboard AR).
+name: EM Nightly
+
+on:
+  schedule:
+    - cron: '0 20 * * *' # every night, 03:00 Vietnam (UTC+7)
+  workflow_dispatch:
+
+concurrency:
+  group: em-nightly
+  cancel-in-progress: false
+
+jobs:
+  test:
+    uses: ./.github/workflows/em-run-tests.yml
+    secrets: inherit
+    with:
+      suite: nightly
+      module: payment
+      environment: em-test
+      runner: ${{ vars.EM_NIGHTLY_RUNNER || 'github' }}
+      timeout: 60

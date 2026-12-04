@@ -9,6 +9,9 @@
 #   em-test  test environment: the default for every suite (user decision 2026-11-19)
 #   em-uat   UAT, only when chosen explicitly
 # Until the JIRA_* secrets exist, the Jira step is skipped. The runner must be able to reach the URL.
+#
+# Runner (input "runner"): github = GitHub-hosted ubuntu-latest (default); self-hosted = our own machine registered
+# with the labels self-hosted + em-runner (no 6-hour limit, Playwright system packages installed once on the machine).
 name: EM run tests (shared)
 
 on:
@@ -49,10 +52,14 @@ on:
         description: 'Job timeout in minutes'
         type: number
         default: 60
+      runner:
+        description: 'github (GitHub-hosted ubuntu-latest) or self-hosted (labels self-hosted + em-runner)'
+        type: string
+        default: github
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner == 'self-hosted' && fromJSON('["self-hosted", "em-runner"]') || 'ubuntu-latest' }}
     timeout-minutes: ${{ inputs.timeout }}
     environment: ${{ inputs.environment }}
     env:
@@ -80,7 +87,8 @@ jobs:
 
       - run: npm ci
 
-      - run: npx playwright install --with-deps ${{ env.BROWSER }}
+      # System packages need sudo: on our own runner they are installed once at setup, so only the browser here.
+      - run: npx playwright install ${{ runner.environment == 'github-hosted' && '--with-deps' || '' }} ${{ env.BROWSER }}
 
       - name: Traceability (case IDs, tags)
         run: node .claude/skills/playwright-skill/scripts/check-traceability.mjs --app em
@@ -140,6 +148,7 @@ jobs:
             echo "- Tags: ${TAGS:-none (every test of the module)}"
             echo "- Environment: ${{ inputs.environment }}"
             echo "- Browser: $BROWSER"
+            echo "- Runner: ${{ inputs.runner }} (${{ runner.name }})"
             if [ -n "$UNTESTED" ]; then echo "- In QA on Jira but **no test yet**: $UNTESTED"; fi
             echo "- Result: ${{ steps.run.outcome }}"
           } >> "$GITHUB_STEP_SUMMARY"
@@ -150,6 +159,20 @@ jobs:
         with:
           name: em-${{ inputs.suite }}-report
           path: projects/em/playwright-report/
+          retention-days: 14
+
+      # One HTML file with the screenshots inside, to share on Teams (.claude/skills/html-report).
+      - name: Build shareable HTML report
+        id: share
+        if: ${{ !cancelled() && (steps.run.outcome == 'success' || steps.run.outcome == 'failure') && hashFiles('projects/em/test-results/results.json') != '' }}
+        run: npm run report -- --app em --title "EM ${{ inputs.suite }} tests" --env "${{ inputs.environment }}" --out "projects/em/reports/em-${{ inputs.suite }}-report.html"
+
+      - name: Upload shareable HTML report
+        if: ${{ !cancelled() && steps.share.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: em-${{ inputs.suite }}-share
+          path: projects/em/reports/em-${{ inputs.suite }}-report.html
           retention-days: 14
 
       - name: Upload JUnit and JSON results
