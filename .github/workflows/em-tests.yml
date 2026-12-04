@@ -30,7 +30,7 @@ on:
       module:
         description: 'Module (folder in projects/em/tests/): all, or one module only'
         type: choice
-        options: [all, invoice, settings, sanity]
+        options: [all, invoice, payment, settings, sanity]
         default: all
       comment:
         description: 'Comment the result on the Jira issues in the tags (@EM-…)'
@@ -46,6 +46,11 @@ on:
         type: choice
         options: [chromium, firefox]
         default: chromium
+      runner:
+        description: 'Runner: github (GitHub-hosted) or self-hosted (our machine, label em-runner)'
+        type: choice
+        options: [github, self-hosted]
+        default: github
   # Jira off for now (needs JIRA_* secrets): 14:30 Vietnam, Jira issues in QA + comments
   # schedule:
   #   - cron: '30 7 * * 1-5'
@@ -65,6 +70,7 @@ jobs:
       comment: ${{ inputs.comment == true }}
       browser: ${{ inputs.browser || 'chromium' }}
       environment: ${{ inputs.environment || 'em-test' }}
+      runner: ${{ inputs.runner || 'github' }}
       jira_qa: ${{ github.event_name == 'schedule' }}
       # Typed by hand: no matching test is an error (probably a typo). Scheduled Jira run: just skip.
       no_tests_ok: ${{ github.event_name == 'schedule' }}
