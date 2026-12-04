@@ -137,7 +137,20 @@ export class InvoiceReportPage extends InvoiceList {
   async filter(type: FilterType, building: string, apartment: string): Promise<void> {
     await this.choose(this.page.getByRole('combobox', { name: 'Filter Type' }), type);
     await this.choose(this.page.getByRole('combobox', { name: 'Building' }), building);
-    await this.choose(this.page.getByRole('combobox', { name: 'Apartment', exact: true }), apartment);
+    // Newer builds (develop, 2026-12) open a "Search Apartment" dialog whose suggestions appear only after typing,
+    // as on the register; older builds list the apartments directly. Handle both.
+    const apartmentBox = this.page.getByRole('combobox', { name: 'Apartment', exact: true });
+    await apartmentBox.click();
+    const search = this.page.getByRole('dialog').getByRole('combobox', { name: 'Search Apartment' });
+    const listed = this.page.getByRole('option', { name: apartment }).first();
+    await search.or(listed).first().waitFor();
+    if (await search.isVisible()) {
+      await search.fill(apartment);
+      await this.page.getByRole('dialog').getByRole('listbox', { name: 'Suggestions' }).getByRole('option', { name: apartment }).first().click();
+    } else {
+      await this.page.keyboard.press('Escape');
+      await this.choose(apartmentBox, apartment);
+    }
     await this.settled();
   }
 }

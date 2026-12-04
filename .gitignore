@@ -19,3 +19,5 @@ blob-report/
 
 # macOS
 .DS_Store
+# Single-file HTML reports for the team (npm run report), contain screenshots: share, don't commit
+projects/*/reports/

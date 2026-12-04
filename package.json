@@ -9,7 +9,8 @@
     "new-project": "node scripts/new-project.mjs",
     "traceability": "node .claude/skills/playwright-skill/scripts/check-traceability.mjs",
     "test:sanity": "node scripts/run-tags.mjs @sanity -- --project=chromium",
-    "test:tags": "node scripts/run-tags.mjs"
+    "test:tags": "node scripts/run-tags.mjs",
+    "report": "node .claude/skills/html-report/scripts/html-report.mjs"
   },
   "keywords": [],
   "author": "",
